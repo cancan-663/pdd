@@ -1,0 +1,1176 @@
+import type {
+  CaseTemplate,
+  DeviceModel,
+  PddSelectorConfig,
+  ProductItem,
+  ProductSku,
+  ProductVariant,
+  QueueEngineState,
+  QueueTask,
+  ScanFolderPreviewItem,
+  Shop,
+} from '@shared/types';
+import { renderTemplateTitlePreview } from '../utils/format';
+
+const STORAGE_KEY = 'pdd_lister_demo_state_v1';
+
+function svgCardDataUrl(params: {
+  bg: string;
+  accent: string;
+  title: string;
+  subtitle: string;
+  width?: number;
+  height?: number;
+}): string {
+  const w = params.width || 800;
+  const h = params.height || 800;
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}" viewBox="0 0 ${w} ${h}">
+    <defs>
+      <linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
+        <stop offset="0%" stop-color="${params.bg}"/>
+        <stop offset="100%" stop-color="#ffffff"/>
+      </linearGradient>
+    </defs>
+    <rect width="100%" height="100%" fill="url(#g)"/>
+    <rect x="${Math.round(w * 0.25)}" y="${Math.round(h * 0.12)}" width="${Math.round(w * 0.5)}" height="${Math.round(h * 0.76)}" rx="48" fill="#ffffff" stroke="${params.accent}" stroke-width="10"/>
+    <rect x="${Math.round(w * 0.31)}" y="${Math.round(h * 0.17)}" width="${Math.round(w * 0.17)}" height="${Math.round(h * 0.15)}" rx="22" fill="${params.bg}" stroke="${params.accent}" stroke-width="4"/>
+    <circle cx="${Math.round(w * 0.36)}" cy="${Math.round(h * 0.22)}" r="16" fill="${params.accent}" opacity="0.75"/>
+    <circle cx="${Math.round(w * 0.43)}" cy="${Math.round(h * 0.27)}" r="16" fill="${params.accent}" opacity="0.5"/>
+    <text x="50%" y="${Math.round(h * 0.54)}" font-family="sans-serif" font-size="34" font-weight="700" fill="#1e293b" text-anchor="middle">${params.title}</text>
+    <text x="50%" y="${Math.round(h * 0.62)}" font-family="sans-serif" font-size="22" fill="#64748b" text-anchor="middle">${params.subtitle}</text>
+  </svg>`;
+  return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+}
+
+interface DemoState {
+  shops: Shop[];
+  models: DeviceModel[];
+  templates: CaseTemplate[];
+  products: ProductItem[];
+  tasks: QueueTask[];
+  queueConfig: {
+    throttleMinMs: number;
+    throttleMaxMs: number;
+    defaultHeadless: boolean;
+  };
+  pausedShopIds: string[];
+  runningShopIds: string[];
+  selectors: PddSelectorConfig;
+}
+
+function buildSkusForDemo(
+  styleCode: string,
+  tpl: CaseTemplate,
+  models: DeviceModel[],
+  variants: ProductVariant[],
+  baseOverride: number | null,
+): ProductSku[] {
+  const basePrice = baseOverride && baseOverride > 0 ? baseOverride : tpl.baseGroupPrice;
+  const selectedIds = new Set(tpl.modelSelections.map((m) => m.modelId));
+  const selectedModels = models.filter((m) => selectedIds.has(m.id));
+  const skus: ProductSku[] = [];
+  for (const v of variants) {
+    for (const m of selectedModels) {
+      const override = tpl.modelSelections.find((s) => s.modelId === m.id)?.priceDeltaOverride;
+      const modelDelta = override ?? m.priceDelta;
+      const groupPrice = Math.round((basePrice + v.priceDelta + modelDelta) * 100) / 100;
+      const singlePrice = Math.round((groupPrice + tpl.singlePriceMarkup) * 100) / 100;
+      skus.push({
+        id: `sku-${styleCode}-${v.code}-${m.code}`,
+        variantId: v.id,
+        variantName: v.name,
+        modelId: m.id,
+        modelName: m.name,
+        modelCode: m.code,
+        skuCode: `${styleCode}-${v.code}-${m.code}`,
+        groupPrice,
+        singlePrice,
+        stock: tpl.defaultStock,
+        imagePath: v.imagePath,
+        enabled: true,
+      });
+    }
+  }
+  return skus;
+}
+
+function createInitialState(): DemoState {
+  const now = new Date().toISOString();
+  const shops: Shop[] = [
+    {
+      id: 'shop-demo-1',
+      name: '拼多多主力手机壳店（演示）',
+      profileDir: 'C:\\pdd-lister\\data\\profiles\\shop-demo-1',
+      browserChannel: 'chromium',
+      loginStatus: 'logged_in',
+      lastCheckedAt: now,
+      defaultShippingTemplate: '全国包邮模板',
+      notes: '在线演示店铺（已模拟登录）',
+      createdAt: now,
+      updatedAt: now,
+    },
+    {
+      id: 'shop-demo-2',
+      name: '潮玩数码配件二店（演示）',
+      profileDir: 'C:\\pdd-lister\\data\\profiles\\shop-demo-2',
+      browserChannel: 'msedge',
+      loginStatus: 'unknown',
+      lastCheckedAt: null,
+      defaultShippingTemplate: '偏远地区补差模板',
+      notes: '',
+      createdAt: now,
+      updatedAt: now,
+    },
+  ];
+
+  const models: DeviceModel[] = [
+    { id: 'm-ip16pm', brand: '苹果', series: 'iPhone 16 系列', name: 'iPhone 16 Pro Max', code: 'IP16PM', priceDelta: 2, sortOrder: 10, enabled: true },
+    { id: 'm-ip16p', brand: '苹果', series: 'iPhone 16 系列', name: 'iPhone 16 Pro', code: 'IP16P', priceDelta: 1, sortOrder: 20, enabled: true },
+    { id: 'm-ip16', brand: '苹果', series: 'iPhone 16 系列', name: 'iPhone 16', code: 'IP16', priceDelta: 0, sortOrder: 30, enabled: true },
+    { id: 'm-ip15pm', brand: '苹果', series: 'iPhone 15 系列', name: 'iPhone 15 Pro Max', code: 'IP15PM', priceDelta: 1, sortOrder: 40, enabled: true },
+    { id: 'm-ip15p', brand: '苹果', series: 'iPhone 15 系列', name: 'iPhone 15 Pro', code: 'IP15P', priceDelta: 0, sortOrder: 50, enabled: true },
+    { id: 'm-ip15', brand: '苹果', series: 'iPhone 15 系列', name: 'iPhone 15', code: 'IP15', priceDelta: 0, sortOrder: 60, enabled: true },
+    { id: 'm-ip14pm', brand: '苹果', series: 'iPhone 14 系列', name: 'iPhone 14 Pro Max', code: 'IP14PM', priceDelta: 0, sortOrder: 70, enabled: true },
+    { id: 'm-ip14', brand: '苹果', series: 'iPhone 14 系列', name: 'iPhone 14', code: 'IP14', priceDelta: 0, sortOrder: 80, enabled: true },
+    { id: 'm-hw-m70p', brand: '华为', series: 'Mate 70 系列', name: 'Mate 70 Pro', code: 'HWM70P', priceDelta: 2, sortOrder: 210, enabled: true },
+    { id: 'm-hw-m70', brand: '华为', series: 'Mate 70 系列', name: 'Mate 70', code: 'HWM70', priceDelta: 0, sortOrder: 220, enabled: true },
+    { id: 'm-hw-p70p', brand: '华为', series: 'Pura 70 系列', name: 'Pura 70 Pro', code: 'HWP70P', priceDelta: 1, sortOrder: 230, enabled: true },
+  ];
+
+  const tplApple: CaseTemplate = {
+    id: 'tpl-apple-silicone',
+    name: '苹果全系列卡通/透明防摔壳标准模板',
+    categoryPath: ['3C数码配件', '手机配件', '手机保护套/壳'],
+    attributes: {
+      适用手机品牌: 'Apple/苹果',
+      材质: 'TPU软壳',
+      保护套质地: '硅胶/TPU',
+      流行元素: '彩绘/防摔/气囊',
+      风格: '可爱/创意/ins风',
+    },
+    titleTemplate: '适用{brand}{coreModels}{material}{style}{name}新款全包防摔手机壳',
+    brandLabel: '苹果',
+    coreModelsLabel: 'iPhone16/15ProMax/14',
+    materialLabel: '液态硅胶',
+    styleLabel: '高级感',
+    skuCodePattern: '{styleCode}-{variantCode}-{modelCode}',
+    baseGroupPrice: 16.8,
+    singlePriceMarkup: 6,
+    defaultStock: 999,
+    shippingTemplate: '全国包邮模板',
+    deliveryPromise: '48小时内发货',
+    servicePromises: ['7天无理由退换', '假一赔十', '坏单包赔'],
+    modelSelections: models
+      .filter((m) => m.brand === '苹果')
+      .map((m) => ({ modelId: m.id })),
+    variantPriceRules: [
+      { keyword: '磁吸', priceDelta: 5, codeSuffix: 'MAG' },
+      { keyword: '支架', priceDelta: 4, codeSuffix: 'STD' },
+    ],
+    createdAt: now,
+    updatedAt: now,
+  };
+
+  const tplHuawei: CaseTemplate = {
+    id: 'tpl-huawei-business',
+    name: '华为Mate/Pura系列商务素皮防摔壳模板',
+    categoryPath: ['3C数码配件', '手机配件', '手机保护套/壳'],
+    attributes: {
+      适用手机品牌: 'HUAWEI/华为',
+      材质: '仿皮/PC硬壳',
+      保护套质地: '素皮',
+      风格: '商务/简约',
+    },
+    titleTemplate: '适用{brand}{coreModels}{material}{style}{name}高端防摔保护壳',
+    brandLabel: '华为',
+    coreModelsLabel: 'Mate70/Pura70Pro',
+    materialLabel: '素皮',
+    styleLabel: '商务轻奢',
+    skuCodePattern: '{styleCode}-{variantCode}-{modelCode}',
+    baseGroupPrice: 24.9,
+    singlePriceMarkup: 8,
+    defaultStock: 800,
+    shippingTemplate: '全国包邮模板',
+    deliveryPromise: '48小时内发货',
+    servicePromises: ['7天无理由退换', '假一赔十'],
+    modelSelections: models
+      .filter((m) => m.brand === '华为')
+      .map((m) => ({ modelId: m.id })),
+    variantPriceRules: [
+      { keyword: '磁吸', priceDelta: 6, codeSuffix: 'MAG' },
+    ],
+    createdAt: now,
+    updatedAt: now,
+  };
+
+  const bearV1 = svgCardDataUrl({ bg: '#FFF4E6', accent: '#F59E0B', title: '奶油白小熊', subtitle: 'KC101 · 气囊防摔' });
+  const bearV2 = svgCardDataUrl({ bg: '#FDE6D2', accent: '#B45309', title: '焦糖棕小熊', subtitle: 'KC101 · 磨砂手感' });
+  const bearV3 = svgCardDataUrl({ bg: '#E0F2FE', accent: '#0284C7', title: '磁吸透明小熊', subtitle: 'KC101 · MagSafe (+¥5)' });
+  const bearMain2 = svgCardDataUrl({ bg: '#FFE8CC', accent: '#EA580C', title: '奶油小熊细节图', subtitle: '已自动补白边至 900×900' });
+  const bearDetail1 = svgCardDataUrl({ bg: '#F8FAFC', accent: '#475569', title: '四角气囊防摔实测', subtitle: '详情长图 790×900', width: 790, height: 900 });
+
+  const kc101Variants: ProductVariant[] = [
+    { id: 'v-101-1', name: '奶油白小熊', code: 'WHTBEAR', imageId: 'img-101-v1', imagePath: bearV1, priceDelta: 0, enabled: true },
+    { id: 'v-101-2', name: '焦糖棕小熊', code: 'BRNBEAR', imageId: 'img-101-v2', imagePath: bearV2, priceDelta: 0, enabled: true },
+    { id: 'v-101-3', name: '磁吸透明小熊', code: 'CLRMAG', imageId: 'img-101-v3', imagePath: bearV3, priceDelta: 5, enabled: true },
+  ];
+
+  const kc101: ProductItem = {
+    id: 'prod-demo-101',
+    styleCode: 'KC101',
+    name: '奶油小熊气囊壳',
+    title: '适用苹果16Promax手机壳可爱奶油小熊iPhone15/14全包防摔软壳女',
+    templateId: tplApple.id,
+    targetShopId: 'shop-demo-1',
+    sourceDir: 'D:\\手机壳素材\\12月新款\\KC101_奶油小熊气囊壳',
+    status: 'ready',
+    mainImages: [
+      {
+        id: 'img-101-m1',
+        role: 'main',
+        originalPath: bearV1,
+        processedPath: bearV1,
+        fileName: '01_主图.jpg',
+        label: '01_主图',
+        width: 800,
+        height: 800,
+        sizeBytes: 184320,
+        processedWidth: 800,
+        processedHeight: 800,
+        processedSizeBytes: 184320,
+        complianceStatus: 'ok',
+        complianceNote: '合规 (800x800, 180KB)',
+      },
+      {
+        id: 'img-101-m2',
+        role: 'main',
+        originalPath: bearMain2,
+        processedPath: bearMain2,
+        fileName: '02_主图.jpg',
+        label: '02_主图',
+        width: 900,
+        height: 720,
+        sizeBytes: 215040,
+        processedWidth: 900,
+        processedHeight: 900,
+        processedSizeBytes: 229376,
+        complianceStatus: 'auto_fixed',
+        complianceNote: '比例 900x720 非1:1，已自动白边居中至正方形',
+      },
+    ],
+    detailImages: [
+      {
+        id: 'img-101-d1',
+        role: 'detail',
+        originalPath: bearDetail1,
+        processedPath: bearDetail1,
+        fileName: '01_详情.jpg',
+        label: '01_详情',
+        width: 790,
+        height: 900,
+        sizeBytes: 307200,
+        processedWidth: 790,
+        processedHeight: 900,
+        processedSizeBytes: 307200,
+        complianceStatus: 'ok',
+        complianceNote: '合规 (790x900, 300KB)',
+      },
+    ],
+    variants: kc101Variants,
+    skus: buildSkusForDemo('KC101', tplApple, models, kc101Variants, 15.8),
+    baseGroupPrice: 15.8,
+    attributesOverride: {},
+    notes: '主推款，支持磁吸加价 +5 元，可点右上角「专注过款」体验键盘流操作',
+    imageCheckSummary: { total: 6, compliant: 5, fixed: 1, errors: 0, warnings: [] },
+    lastTaskId: null,
+    lastError: null,
+    pddDraftUrl: null,
+    createdAt: now,
+    updatedAt: now,
+  };
+
+  const titV1 = svgCardDataUrl({ bg: '#E2E8F0', accent: '#334155', title: '原色钛灰', subtitle: 'KC102 · 电镀边框' });
+  const titV2 = svgCardDataUrl({ bg: '#CBD5E1', accent: '#0F172A', title: '暗夜黑支架', subtitle: 'KC102 · 隐藏支架 (+¥4)' });
+  const kc102Variants: ProductVariant[] = [
+    { id: 'v-102-1', name: '钛灰色', code: 'GRY', imageId: 'img-102-v1', imagePath: titV1, priceDelta: 0, enabled: true },
+    { id: 'v-102-2', name: '暗夜黑支架', code: 'BLKSTD', imageId: 'img-102-v2', imagePath: titV2, priceDelta: 4, enabled: true },
+  ];
+
+  const kc102: ProductItem = {
+    id: 'prod-demo-102',
+    styleCode: 'KC102',
+    name: '极简钛灰电镀支架壳',
+    title: renderTemplateTitlePreview(tplApple, '极简钛灰电镀支架壳', 'KC102'),
+    templateId: tplApple.id,
+    targetShopId: 'shop-demo-1',
+    sourceDir: 'D:\\手机壳素材\\12月新款\\KC102_极简钛灰电镀支架壳',
+    status: 'draft_saved',
+    mainImages: [
+      {
+        id: 'img-102-m1',
+        role: 'main',
+        originalPath: titV1,
+        processedPath: titV1,
+        fileName: '01_主图.jpg',
+        label: '01_主图',
+        width: 800,
+        height: 800,
+        sizeBytes: 172000,
+        processedWidth: 800,
+        processedHeight: 800,
+        processedSizeBytes: 172000,
+        complianceStatus: 'ok',
+        complianceNote: '合规 (800x800, 168KB)',
+      },
+    ],
+    detailImages: [
+      {
+        id: 'img-102-d1',
+        role: 'detail',
+        originalPath: titV2,
+        processedPath: titV2,
+        fileName: '01_详情.jpg',
+        label: '01_详情',
+        width: 790,
+        height: 800,
+        sizeBytes: 240000,
+        processedWidth: 790,
+        processedHeight: 800,
+        processedSizeBytes: 240000,
+        complianceStatus: 'ok',
+        complianceNote: '合规 (790x800, 234KB)',
+      },
+    ],
+    variants: kc102Variants,
+    skus: buildSkusForDemo('KC102', tplApple, models, kc102Variants, 19.9),
+    baseGroupPrice: 19.9,
+    attributesOverride: {},
+    notes: '商务款支架，已完成草稿箱自动入库演示',
+    imageCheckSummary: { total: 4, compliant: 4, fixed: 0, errors: 0, warnings: [] },
+    lastTaskId: 'task-demo-102',
+    lastError: null,
+    pddDraftUrl: 'https://cancan-663.github.io/pdd/?mockSaved=KC102',
+    createdAt: now,
+    updatedAt: now,
+  };
+
+  const flwV1 = svgCardDataUrl({ bg: '#FCE7F3', accent: '#DB2777', title: '落日郁金香', subtitle: 'KC103 · 炫彩菲林' });
+  const flwV2 = svgCardDataUrl({ bg: '#EDE9FE', accent: '#7C3AED', title: '磁吸郁金香', subtitle: 'KC103 · MagSafe (+¥6)' });
+  const kc103Variants: ProductVariant[] = [
+    { id: 'v-103-1', name: '落日粉郁金香', code: 'PNKFLW', imageId: 'img-103-v1', imagePath: flwV1, priceDelta: 0, enabled: true },
+    { id: 'v-103-2', name: '磁吸紫郁金香', code: 'PURMAG', imageId: 'img-103-v2', imagePath: flwV2, priceDelta: 6, enabled: true },
+  ];
+
+  const kc103: ProductItem = {
+    id: 'prod-demo-103',
+    styleCode: 'KC103',
+    name: '落日郁金香素皮壳',
+    title: renderTemplateTitlePreview(tplHuawei, '落日郁金香素皮壳', 'KC103'),
+    templateId: tplHuawei.id,
+    targetShopId: 'shop-demo-2',
+    sourceDir: 'D:\\手机壳素材\\12月新款\\KC103_落日郁金香素皮壳',
+    status: 'ready',
+    mainImages: [
+      {
+        id: 'img-103-m1',
+        role: 'main',
+        originalPath: flwV1,
+        processedPath: flwV1,
+        fileName: '01_主图.jpg',
+        label: '01_主图',
+        width: 800,
+        height: 800,
+        sizeBytes: 195000,
+        processedWidth: 800,
+        processedHeight: 800,
+        processedSizeBytes: 195000,
+        complianceStatus: 'ok',
+        complianceNote: '合规 (800x800, 190KB)',
+      },
+    ],
+    detailImages: [],
+    variants: kc103Variants,
+    skus: buildSkusForDemo('KC103', tplHuawei, models, kc103Variants, 26.8),
+    baseGroupPrice: 26.8,
+    attributesOverride: {},
+    notes: '华为专场款',
+    imageCheckSummary: { total: 3, compliant: 3, fixed: 0, errors: 0, warnings: ['缺少详情图（可在本地补充后导入）'] },
+    lastTaskId: null,
+    lastError: null,
+    pddDraftUrl: null,
+    createdAt: now,
+    updatedAt: now,
+  };
+
+  const demoShot = svgCardDataUrl({
+    bg: '#ECFDF5',
+    accent: '#059669',
+    title: '保存草稿成功截图预览',
+    subtitle: 'KC102 · 已填入 2 款式 / 16 条 SKU',
+    width: 1100,
+    height: 700,
+  });
+
+  const tasks: QueueTask[] = [
+    {
+      id: 'task-demo-102',
+      productId: kc102.id,
+      productTitle: kc102.title,
+      styleCode: kc102.styleCode,
+      shopId: 'shop-demo-1',
+      shopName: '拼多多主力手机壳店（演示）',
+      status: 'succeeded',
+      headless: false,
+      currentStep: '已成功加入草稿箱',
+      progress: 100,
+      screenshotPath: demoShot,
+      errorMessage: null,
+      logs: [
+        { timestamp: now, level: 'info', message: '任务创建：目标店铺「拼多多主力手机壳店（演示）」' },
+        { timestamp: now, level: 'info', message: '已填写商品标题并上传 1 张合规主图' },
+        { timestamp: now, level: 'info', message: '已写入 2 个款式与 16 条双规格 SKU 报价/编码' },
+        { timestamp: now, level: 'success', message: '成功保存到草稿箱（在线演示模拟）' },
+      ],
+      startedAt: now,
+      finishedAt: now,
+      createdAt: now,
+    },
+  ];
+
+  const selectors: PddSelectorConfig = {
+    version: '1.0.0',
+    publishUrl: 'http://localhost:3456/mock-pdd/goods_add',
+    loginUrl: 'http://localhost:3456/mock-pdd/goods_list',
+    goodsListUrl: 'http://localhost:3456/mock-pdd/goods_list',
+    updatedAt: now,
+    fields: [
+      {
+        key: 'login_indicator',
+        label: '已登录态标志',
+        description: '用于判定当前店铺后台是否保持有效登录',
+        actionType: 'custom',
+        required: true,
+        selectors: ['[class*="mall-name"]', 'text=发布新商品'],
+      },
+      {
+        key: 'title_input',
+        label: '商品标题输入框',
+        description: '填写自动拼接并微调后的手机壳商品标题',
+        actionType: 'input',
+        required: true,
+        selectors: ['input[placeholder*="商品标题"]', 'input[placeholder*="请输入商品标题"]'],
+      },
+      {
+        key: 'save_draft_btn',
+        label: '保存草稿按钮',
+        description: '完成填写后点击存入拼多多草稿箱',
+        actionType: 'click',
+        required: true,
+        selectors: ['button:has-text("保存草稿")', 'button:has-text("存草稿")'],
+      },
+    ],
+  };
+
+  return {
+    shops,
+    models,
+    templates: [tplApple, tplHuawei],
+    products: [kc101, kc102, kc103],
+    tasks,
+    queueConfig: {
+      throttleMinMs: 2500,
+      throttleMaxMs: 5500,
+      defaultHeadless: false,
+    },
+    pausedShopIds: [],
+    runningShopIds: [],
+    selectors,
+  };
+}
+
+function loadState(): DemoState {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (raw) {
+      return JSON.parse(raw) as DemoState;
+    }
+  } catch {
+    // 忽略读取异常
+  }
+  const init = createInitialState();
+  saveState(init);
+  return init;
+}
+
+function saveState(state: DemoState): void {
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+  } catch {
+    // 忽略配额异常
+  }
+}
+
+export const demoApi = {
+  resetDemo(): void {
+    const init = createInitialState();
+    saveState(init);
+  },
+
+  async listShops(): Promise<Shop[]> {
+    return loadState().shops;
+  },
+
+  async createShop(payload: {
+    name: string;
+    browserChannel?: Shop['browserChannel'];
+    defaultShippingTemplate?: string;
+    notes?: string;
+  }): Promise<Shop> {
+    const state = loadState();
+    const now = new Date().toISOString();
+    const shop: Shop = {
+      id: `shop-${Math.random().toString(36).slice(2, 8)}`,
+      name: payload.name.trim(),
+      profileDir: `C:\\pdd-lister\\data\\profiles\\${payload.name.trim()}`,
+      browserChannel: payload.browserChannel || 'chromium',
+      loginStatus: 'unknown',
+      lastCheckedAt: null,
+      defaultShippingTemplate: payload.defaultShippingTemplate || '全国包邮模板',
+      notes: payload.notes || '',
+      createdAt: now,
+      updatedAt: now,
+    };
+    state.shops.push(shop);
+    saveState(state);
+    return shop;
+  },
+
+  async updateShop(id: string, patch: Partial<Shop>): Promise<Shop> {
+    const state = loadState();
+    const idx = state.shops.findIndex((s) => s.id === id);
+    if (idx < 0) throw new Error('店铺不存在');
+    state.shops[idx] = {
+      ...state.shops[idx],
+      ...patch,
+      updatedAt: new Date().toISOString(),
+    };
+    saveState(state);
+    return state.shops[idx];
+  },
+
+  async deleteShop(id: string): Promise<{ deleted: boolean }> {
+    const state = loadState();
+    state.shops = state.shops.filter((s) => s.id !== id);
+    saveState(state);
+    return { deleted: true };
+  },
+
+  async openShopLogin(id: string) {
+    const state = loadState();
+    const shop = state.shops.find((s) => s.id === id);
+    if (!shop) throw new Error('店铺不存在');
+    shop.loginStatus = 'logged_in';
+    shop.lastCheckedAt = new Date().toISOString();
+    saveState(state);
+    return {
+      shop,
+      status: shop.loginStatus,
+      detail: '在线演示模式：已模拟打开店铺浏览器并完成扫码登录',
+    };
+  },
+
+  async checkShopLogin(id: string) {
+    const state = loadState();
+    const shop = state.shops.find((s) => s.id === id);
+    if (!shop) throw new Error('店铺不存在');
+    shop.loginStatus = 'logged_in';
+    shop.lastCheckedAt = new Date().toISOString();
+    saveState(state);
+    return {
+      shop,
+      status: shop.loginStatus,
+      detail: '在线演示模式：登录态有效',
+    };
+  },
+
+  async probeShopDom() {
+    return {
+      url: 'https://cancan-663.github.io/pdd/demo-publish',
+      title: '拼多多发布页（演示抓取）',
+      elements: [
+        {
+          tag: 'input',
+          type: 'text',
+          placeholder: '请输入商品标题',
+          text: '',
+          id: 'goods-title',
+          className: 'pdd-input',
+          suggestedSelector: 'input[placeholder*="请输入商品标题"]',
+        },
+        {
+          tag: 'button',
+          type: 'button',
+          placeholder: '',
+          text: '保存草稿',
+          id: 'save-draft-btn',
+          className: 'pdd-btn-primary',
+          suggestedSelector: 'button:has-text("保存草稿")',
+        },
+      ],
+    };
+  },
+
+  async listModels(): Promise<DeviceModel[]> {
+    return loadState().models;
+  },
+
+  async saveModel(
+    model: Omit<DeviceModel, 'id'> & { id?: string },
+  ): Promise<DeviceModel> {
+    const state = loadState();
+    const id = model.id || `m-${Math.random().toString(36).slice(2, 8)}`;
+    const next: DeviceModel = { ...model, id, code: model.code.toUpperCase() };
+    const idx = state.models.findIndex((m) => m.id === id);
+    if (idx >= 0) state.models[idx] = next;
+    else state.models.push(next);
+    saveState(state);
+    return next;
+  },
+
+  async deleteModel(id: string): Promise<{ deleted: boolean }> {
+    const state = loadState();
+    state.models = state.models.filter((m) => m.id !== id);
+    saveState(state);
+    return { deleted: true };
+  },
+
+  async listTemplates(): Promise<CaseTemplate[]> {
+    return loadState().templates;
+  },
+
+  async saveTemplate(
+    tpl: Omit<CaseTemplate, 'id' | 'createdAt' | 'updatedAt'> & { id?: string },
+  ): Promise<CaseTemplate> {
+    const state = loadState();
+    const now = new Date().toISOString();
+    const id = tpl.id || `tpl-${Math.random().toString(36).slice(2, 8)}`;
+    const existing = state.templates.find((t) => t.id === id);
+    const next: CaseTemplate = {
+      ...tpl,
+      id,
+      createdAt: existing?.createdAt || now,
+      updatedAt: now,
+    };
+    const idx = state.templates.findIndex((t) => t.id === id);
+    if (idx >= 0) state.templates[idx] = next;
+    else state.templates.unshift(next);
+    saveState(state);
+    return next;
+  },
+
+  async deleteTemplate(id: string): Promise<{ deleted: boolean }> {
+    const state = loadState();
+    state.templates = state.templates.filter((t) => t.id !== id);
+    saveState(state);
+    return { deleted: true };
+  },
+
+  async getDefaultSamplePath() {
+    return { path: 'D:\\手机壳素材\\示例素材包' };
+  },
+
+  async createSampleMaterials(rootDir?: string) {
+    return { rootDir: rootDir || 'D:\\手机壳素材\\示例素材包' };
+  },
+
+  async scanImportDir(
+    rootDir: string,
+  ): Promise<{ rootDir: string; items: ScanFolderPreviewItem[] }> {
+    const state = loadState();
+    const existingDirs = new Set(state.products.map((p) => p.sourceDir));
+    const items: ScanFolderPreviewItem[] = [
+      {
+        folderName: 'KC104_薄荷碎花波浪壳',
+        folderPath: `${rootDir}\\KC104_薄荷碎花波浪壳`,
+        styleCode: 'KC104',
+        name: '薄荷碎花波浪壳',
+        mainImageCount: 3,
+        skuImageCount: 2,
+        detailImageCount: 2,
+        excelMatched: true,
+        excelTitle: '适用苹果16ProMax薄荷绿碎花波浪边防摔手机壳ins风',
+        excelBasePrice: 17.8,
+        warnings: [],
+        alreadyImported: existingDirs.has(`${rootDir}\\KC104_薄荷碎花波浪壳`),
+      },
+      {
+        folderName: 'KC105_透黑磁吸镜头支架壳',
+        folderPath: `${rootDir}\\KC105_透黑磁吸镜头支架壳`,
+        styleCode: 'KC105',
+        name: '透黑磁吸镜头支架壳',
+        mainImageCount: 2,
+        skuImageCount: 2,
+        detailImageCount: 1,
+        excelMatched: false,
+        warnings: [],
+        alreadyImported: existingDirs.has(`${rootDir}\\KC105_透黑磁吸镜头支架壳`),
+      },
+    ];
+    return { rootDir, items };
+  },
+
+  async commitImport(payload: {
+    folderPaths: string[];
+    rootDir?: string;
+    templateId: string;
+    targetShopId: string | null;
+  }): Promise<{ imported: ProductItem[] }> {
+    const state = loadState();
+    const tpl =
+      state.templates.find((t) => t.id === payload.templateId) ||
+      state.templates[0];
+    const now = new Date().toISOString();
+    const imported: ProductItem[] = [];
+
+    for (const fp of payload.folderPaths) {
+      const folderName = fp.split(/[/\\]/).pop() || 'KC_NEW';
+      const [codePart, ...nameParts] = folderName.split('_');
+      const styleCode = (codePart || 'KC109').toUpperCase();
+      const name = nameParts.join('_') || folderName;
+
+      const thumbA = svgCardDataUrl({
+        bg: '#DCFCE7',
+        accent: '#16A34A',
+        title: name,
+        subtitle: `${styleCode} · 主图预览`,
+      });
+      const thumbB = svgCardDataUrl({
+        bg: '#E0E7FF',
+        accent: '#4F46E5',
+        title: `磁吸${name}`,
+        subtitle: `${styleCode} · 自动加价 (+¥5)`,
+      });
+
+      const variants: ProductVariant[] = [
+        {
+          id: `v-${styleCode}-1`,
+          name: '标准配色',
+          code: 'STD',
+          imageId: `img-${styleCode}-v1`,
+          imagePath: thumbA,
+          priceDelta: 0,
+          enabled: true,
+        },
+        {
+          id: `v-${styleCode}-2`,
+          name: '磁吸升级款',
+          code: 'MAG',
+          imageId: `img-${styleCode}-v2`,
+          imagePath: thumbB,
+          priceDelta: 5,
+          enabled: true,
+        },
+      ];
+
+      const item: ProductItem = {
+        id: `prod-${Math.random().toString(36).slice(2, 8)}`,
+        styleCode,
+        name,
+        title: renderTemplateTitlePreview(tpl, name, styleCode),
+        templateId: tpl.id,
+        targetShopId: payload.targetShopId,
+        sourceDir: fp,
+        status: 'ready',
+        mainImages: [
+          {
+            id: `img-${styleCode}-m1`,
+            role: 'main',
+            originalPath: thumbA,
+            processedPath: thumbA,
+            fileName: '01_主图.jpg',
+            label: '01_主图',
+            width: 800,
+            height: 800,
+            sizeBytes: 180000,
+            processedWidth: 800,
+            processedHeight: 800,
+            processedSizeBytes: 180000,
+            complianceStatus: 'ok',
+            complianceNote: '合规 (800x800, 176KB)',
+          },
+        ],
+        detailImages: [
+          {
+            id: `img-${styleCode}-d1`,
+            role: 'detail',
+            originalPath: thumbB,
+            processedPath: thumbB,
+            fileName: '01_详情.jpg',
+            label: '01_详情',
+            width: 790,
+            height: 850,
+            sizeBytes: 220000,
+            processedWidth: 790,
+            processedHeight: 850,
+            processedSizeBytes: 220000,
+            complianceStatus: 'ok',
+            complianceNote: '合规 (790x850, 215KB)',
+          },
+        ],
+        variants,
+        skus: buildSkusForDemo(styleCode, tpl, state.models, variants, null),
+        baseGroupPrice: null,
+        attributesOverride: {},
+        notes: '在线演示批量导入生成',
+        imageCheckSummary: { total: 4, compliant: 4, fixed: 0, errors: 0, warnings: [] },
+        lastTaskId: null,
+        lastError: null,
+        pddDraftUrl: null,
+        createdAt: now,
+        updatedAt: now,
+      };
+      state.products.unshift(item);
+      imported.push(item);
+    }
+
+    saveState(state);
+    return { imported };
+  },
+
+  async listProducts(): Promise<ProductItem[]> {
+    return loadState().products;
+  },
+
+  async updateProduct(
+    id: string,
+    patch: Partial<ProductItem>,
+  ): Promise<ProductItem> {
+    const state = loadState();
+    const idx = state.products.findIndex((p) => p.id === id);
+    if (idx < 0) throw new Error('商品不存在');
+    state.products[idx] = {
+      ...state.products[idx],
+      ...patch,
+      updatedAt: new Date().toISOString(),
+    };
+    saveState(state);
+    return state.products[idx];
+  },
+
+  async applyTemplate(
+    id: string,
+    payload: {
+      templateId: string;
+      preserveCustomTitle?: boolean;
+      baseGroupPrice?: number | null;
+    },
+  ): Promise<ProductItem> {
+    const state = loadState();
+    const idx = state.products.findIndex((p) => p.id === id);
+    if (idx < 0) throw new Error('商品不存在');
+    const tpl = state.templates.find((t) => t.id === payload.templateId);
+    if (!tpl) throw new Error('模板不存在');
+
+    const prev = state.products[idx];
+    const basePrice =
+      payload.baseGroupPrice !== undefined
+        ? payload.baseGroupPrice
+        : prev.baseGroupPrice;
+    const next: ProductItem = {
+      ...prev,
+      templateId: tpl.id,
+      baseGroupPrice: basePrice,
+      title: payload.preserveCustomTitle
+        ? prev.title
+        : renderTemplateTitlePreview(tpl, prev.name, prev.styleCode),
+      skus: buildSkusForDemo(
+        prev.styleCode,
+        tpl,
+        state.models,
+        prev.variants,
+        basePrice,
+      ),
+      updatedAt: new Date().toISOString(),
+    };
+    state.products[idx] = next;
+    saveState(state);
+    return next;
+  },
+
+  async reprocessImages(id: string): Promise<ProductItem> {
+    const state = loadState();
+    const p = state.products.find((item) => item.id === id);
+    if (!p) throw new Error('商品不存在');
+    return p;
+  },
+
+  async rebuildTitle(id: string): Promise<ProductItem> {
+    const state = loadState();
+    const idx = state.products.findIndex((p) => p.id === id);
+    if (idx < 0) throw new Error('商品不存在');
+    const item = state.products[idx];
+    const tpl =
+      state.templates.find((t) => t.id === item.templateId) ||
+      state.templates[0];
+    state.products[idx] = {
+      ...item,
+      title: renderTemplateTitlePreview(tpl, item.name, item.styleCode),
+      updatedAt: new Date().toISOString(),
+    };
+    saveState(state);
+    return state.products[idx];
+  },
+
+  async deleteProduct(id: string): Promise<{ deleted: boolean }> {
+    const state = loadState();
+    state.products = state.products.filter((p) => p.id !== id);
+    saveState(state);
+    return { deleted: true };
+  },
+
+  async batchDeleteProducts(ids: string[]): Promise<{ deletedCount: number }> {
+    const state = loadState();
+    const set = new Set(ids);
+    const before = state.products.length;
+    state.products = state.products.filter((p) => !set.has(p.id));
+    saveState(state);
+    return { deletedCount: before - state.products.length };
+  },
+
+  async getQueue(): Promise<{ state: QueueEngineState; tasks: QueueTask[] }> {
+    const s = loadState();
+    return {
+      state: {
+        runningShopIds: s.runningShopIds,
+        pausedShopIds: s.pausedShopIds,
+        throttleMinMs: s.queueConfig.throttleMinMs,
+        throttleMaxMs: s.queueConfig.throttleMaxMs,
+        defaultHeadless: s.queueConfig.defaultHeadless,
+      },
+      tasks: s.tasks,
+    };
+  },
+
+  async updateQueueConfig(cfg: {
+    throttleMinMs?: number;
+    throttleMaxMs?: number;
+    defaultHeadless?: boolean;
+  }): Promise<QueueEngineState> {
+    const s = loadState();
+    s.queueConfig = {
+      throttleMinMs: cfg.throttleMinMs ?? s.queueConfig.throttleMinMs,
+      throttleMaxMs: cfg.throttleMaxMs ?? s.queueConfig.throttleMaxMs,
+      defaultHeadless: cfg.defaultHeadless ?? s.queueConfig.defaultHeadless,
+    };
+    saveState(s);
+    return {
+      runningShopIds: s.runningShopIds,
+      pausedShopIds: s.pausedShopIds,
+      ...s.queueConfig,
+    };
+  },
+
+  async enqueueProducts(payload: {
+    productIds: string[];
+    shopId: string;
+    headless?: boolean;
+  }): Promise<{ tasks: QueueTask[] }> {
+    const s = loadState();
+    const shop = s.shops.find((sh) => sh.id === payload.shopId) || s.shops[0];
+    const now = new Date().toISOString();
+    const created: QueueTask[] = [];
+
+    for (const pid of payload.productIds) {
+      const prod = s.products.find((p) => p.id === pid);
+      if (!prod) continue;
+      const taskId = `task-${Math.random().toString(36).slice(2, 8)}`;
+      const task: QueueTask = {
+        id: taskId,
+        productId: prod.id,
+        productTitle: prod.title,
+        styleCode: prod.styleCode,
+        shopId: shop.id,
+        shopName: shop.name,
+        status: 'queued',
+        headless: payload.headless ?? s.queueConfig.defaultHeadless,
+        currentStep: '已加入队列等待执行（在线模拟）',
+        progress: 0,
+        screenshotPath: null,
+        errorMessage: null,
+        logs: [
+          {
+            timestamp: now,
+            level: 'info',
+            message: `任务创建：目标店铺「${shop.name}」（演示模拟推流）`,
+          },
+        ],
+        startedAt: null,
+        finishedAt: null,
+        createdAt: now,
+      };
+      s.tasks.unshift(task);
+      prod.status = 'queued';
+      prod.targetShopId = shop.id;
+      prod.lastTaskId = taskId;
+      prod.updatedAt = now;
+      created.push(task);
+    }
+
+    if (created.length > 0 && !s.pausedShopIds.includes(shop.id)) {
+      if (!s.runningShopIds.includes(shop.id)) {
+        s.runningShopIds.push(shop.id);
+      }
+      saveState(s);
+      simulateQueueProgress(created.map((t) => t.id), shop.id);
+    } else {
+      saveState(s);
+    }
+
+    return { tasks: created };
+  },
+
+  async pauseShopQueue(shopId: string): Promise<QueueEngineState> {
+    const s = loadState();
+    if (!s.pausedShopIds.includes(shopId)) s.pausedShopIds.push(shopId);
+    saveState(s);
+    return (await this.getQueue()).state;
+  },
+
+  async resumeShopQueue(shopId: string): Promise<QueueEngineState> {
+    const s = loadState();
+    s.pausedShopIds = s.pausedShopIds.filter((id) => id !== shopId);
+    const pendingIds = s.tasks
+      .filter((t) => t.shopId === shopId && (t.status === 'queued' || t.status === 'paused_auth'))
+      .map((t) => t.id);
+    if (pendingIds.length > 0 && !s.runningShopIds.includes(shopId)) {
+      s.runningShopIds.push(shopId);
+    }
+    saveState(s);
+    if (pendingIds.length > 0) simulateQueueProgress(pendingIds, shopId);
+    return (await this.getQueue()).state;
+  },
+
+  async retryTask(taskId: string): Promise<QueueTask> {
+    const s = loadState();
+    const old = s.tasks.find((t) => t.id === taskId);
+    if (!old) throw new Error('任务不存在');
+    const res = await this.enqueueProducts({
+      productIds: [old.productId],
+      shopId: old.shopId,
+      headless: old.headless,
+    });
+    return res.tasks[0];
+  },
+
+  async cancelTask(taskId: string): Promise<QueueTask> {
+    const s = loadState();
+    const task = s.tasks.find((t) => t.id === taskId);
+    if (!task) throw new Error('任务不存在');
+    task.status = 'cancelled';
+    task.currentStep = '任务已手动取消';
+    const prod = s.products.find((p) => p.id === task.productId);
+    if (prod && prod.status === 'queued') {
+      prod.status = 'ready';
+    }
+    saveState(s);
+    return task;
+  },
+
+  async getSelectors() {
+    return loadState().selectors;
+  },
+
+  async saveSelectors(cfg: PddSelectorConfig) {
+    const s = loadState();
+    s.selectors = { ...cfg, updatedAt: new Date().toISOString() };
+    saveState(s);
+    return s.selectors;
+  },
+
+  async resetSelectors() {
+    const init = createInitialState();
+    const s = loadState();
+    s.selectors = init.selectors;
+    saveState(s);
+    return s.selectors;
+  },
+
+  async switchTargetMode(mode: 'pdd' | 'mock') {
+    const s = loadState();
+    s.selectors = {
+      ...s.selectors,
+      publishUrl:
+        mode === 'mock'
+          ? 'http://localhost:3456/mock-pdd/goods_add'
+          : 'https://mms.pinduoduo.com/goods/goods_add',
+      updatedAt: new Date().toISOString(),
+    };
+    saveState(s);
+    return s.selectors;
+  },
+};
+
+function simulateQueueProgress(taskIds: string[], shopId: string): void {
+  const steps = [
+    { delay: 600, progress: 25, step: '打开发布页并填写标题' },
+    { delay: 1300, progress: 55, step: '上传合规主图与款式图' },
+    { delay: 2000, progress: 85, step: '写入双规格 SKU 报价矩阵' },
+    { delay: 2700, progress: 100, step: '已成功加入草稿箱' },
+  ];
+
+  taskIds.forEach((taskId, order) => {
+    const baseOffset = order * 2900;
+    steps.forEach((st) => {
+      window.setTimeout(() => {
+        const state = loadState();
+        if (state.pausedShopIds.includes(shopId)) return;
+        const task = state.tasks.find((t) => t.id === taskId);
+        if (!task || task.status === 'cancelled') return;
+        const prod = state.products.find((p) => p.id === task.productId);
+        const now = new Date().toISOString();
+
+        if (st.progress < 100) {
+          task.status = 'running';
+          task.startedAt = task.startedAt || now;
+          task.currentStep = st.step;
+          task.progress = st.progress;
+          task.logs.push({ timestamp: now, level: 'info', message: st.step });
+          if (prod) prod.status = 'running';
+        } else {
+          task.status = 'succeeded';
+          task.progress = 100;
+          task.currentStep = st.step;
+          task.finishedAt = now;
+          task.screenshotPath = svgCardDataUrl({
+            bg: '#ECFDF5',
+            accent: '#059669',
+            title: `${task.styleCode} 保存草稿成功`,
+            subtitle: `已在演练中写入 ${prod?.skus.length || 0} 条 SKU`,
+            width: 1100,
+            height: 700,
+          });
+          task.logs.push({
+            timestamp: now,
+            level: 'success',
+            message: '模拟保存草稿完成（真实浏览器自动化请本地运行）',
+          });
+          if (prod) {
+            prod.status = 'draft_saved';
+            prod.updatedAt = now;
+          }
+          const stillActive = state.tasks.some(
+            (t) =>
+              t.shopId === shopId &&
+              (t.status === 'queued' || t.status === 'running'),
+          );
+          if (!stillActive) {
+            state.runningShopIds = state.runningShopIds.filter(
+              (id) => id !== shopId,
+            );
+          }
+        }
+        saveState(state);
+      }, baseOffset + st.delay);
+    });
+  });
+}

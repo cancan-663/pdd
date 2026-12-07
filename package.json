@@ -1,0 +1,40 @@
+{
+  "name": "pdd-phone-case-lister",
+  "version": "1.0.0",
+  "private": true,
+  "description": "拼多多手机壳自动上架（一键加入草稿箱）本地看板与 Playwright 自动化系统",
+  "type": "module",
+  "scripts": {
+    "dev": "concurrently -n API,WEB -c cyan,green \"tsx watch --no-warnings src/server/index.ts\" \"vite\"",
+    "dev:server": "tsx watch --no-warnings src/server/index.ts",
+    "dev:web": "vite",
+    "build": "vite build && tsc -p tsconfig.server.json",
+    "start": "node --no-warnings dist/server/index.js",
+    "test": "vitest run",
+    "probe:pdd": "tsx --no-warnings src/server/automation/probeCli.ts"
+  },
+  "dependencies": {
+    "cors": "^2.8.5",
+    "express": "^4.21.2",
+    "lucide-react": "^0.475.0",
+    "playwright": "^1.51.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "sharp": "^0.33.5",
+    "xlsx": "^0.18.5"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.0.9",
+    "@types/cors": "^2.8.17",
+    "@types/express": "^5.0.0",
+    "@types/node": "^22.13.5",
+    "@types/react": "^19.0.10",
+    "@types/react-dom": "^19.0.4",
+    "@vitejs/plugin-react": "^4.3.4",
+    "concurrently": "^9.1.2",
+    "tailwindcss": "^4.0.9",
+    "tsx": "^4.19.3",
+    "typescript": "^5.7.3",
+    "vitest": "^3.0.7"
+  }
+}
