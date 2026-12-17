@@ -8,21 +8,42 @@ import {
   Save,
   Image as ImageIcon,
   Rocket,
-  Check,
   ZoomIn,
+  ExternalLink,
+  Scissors,
+  ArrowLeft,
+  ArrowRight,
+  Star,
+  Trash2,
+  FolderOpen,
+  Copy,
+  Pencil,
+  Plus,
+  Loader2,
+  FolderSync,
+  Link2,
 } from 'lucide-react';
 import type {
   CaseTemplate,
   ImageAsset,
+  ImageFitMode,
   ProductItem,
   ProductSku,
+  ProductVariant,
   Shop,
 } from '@shared/types';
 import { api, fileUrl } from '../api/client';
 import { ProductStatusBadge } from './StatusBadge';
+import { AppCheckbox } from './AppCheckbox';
+import { NumberInput } from './NumberInput';
 import { useToast } from './Toast';
 import { useConfirm } from './ConfirmDialog';
-import { calcPddTitleUnits } from '../utils/format';
+import {
+  calcPddTitleUnits,
+  compactPddTitle,
+  renderTemplateTitlePreview,
+} from '../utils/format';
+import { checkProductPreflight } from '../utils/preflight';
 
 interface Props {
   product: ProductItem | null;
@@ -31,6 +52,22 @@ interface Props {
   onClose: () => void;
   onUpdated: (item: ProductItem) => void;
   onPushSingle: (product: ProductItem, shopId: string) => Promise<void>;
+  onOpenDraft: (shopId?: string | null, url?: string | null) => Promise<void>;
+}
+
+const FIT_MODE_OPTIONS: Array<{ value: ImageFitMode; label: string }> = [
+  { value: 'white', label: '非1:1 自动补白边' },
+  { value: 'edge', label: '非1:1 取边缘主色填充' },
+  { value: 'blur', label: '非1:1 模糊延展背景' },
+  { value: 'cover', label: '非1:1 居中裁剪' },
+];
+
+type BatchPriceMode = 'delta' | 'set' | 'percent' | 'ending';
+
+interface AttrRow {
+  id: string;
+  key: string;
+  value: string;
 }
 
 export function ProductDetailDrawer({
@@ -40,6 +77,7 @@ export function ProductDetailDrawer({
   onClose,
   onUpdated,
   onPushSingle,
+  onOpenDraft,
 }: Props) {
   const toast = useToast();
   const confirm = useConfirm();
@@ -50,33 +88,61 @@ export function ProductDetailDrawer({
   const [busyAction, setBusyAction] = useState('');
   const [activeTab, setActiveTab] = useState<'sku' | 'images' | 'attrs'>('sku');
   const [skuFilter, setSkuFilter] = useState('');
-  const [batchMode, setBatchMode] = useState<'delta' | 'set'>('delta');
+  const [batchMode, setBatchMode] = useState<BatchPriceMode>('delta');
   const [batchGroupPrice, setBatchGroupPrice] = useState('');
   const [batchStock, setBatchStock] = useState('');
+  const [syncSinglePrice, setSyncSinglePrice] = useState(true);
+  const [fitMode, setFitMode] = useState<ImageFitMode>('white');
   const [previewImage, setPreviewImage] = useState<ImageAsset | null>(null);
+  const [previewShowOriginal, setPreviewShowOriginal] = useState(false);
+  const [editingVariantId, setEditingVariantId] = useState<string | null>(null);
+  const [attrRows, setAttrRows] = useState<AttrRow[]>([]);
 
   const lastSavedSnapshotRef = useRef<string>('');
   const currentIdRef = useRef<string | null>(null);
   const skuInputRefs = useRef<Map<string, HTMLInputElement>>(new Map());
+
+  const serializeForDirty = useCallback((item: ProductItem, rows: AttrRow[]) => {
+    const attrs: Record<string, string> = {};
+    for (const r of rows) {
+      if (r.key.trim()) attrs[r.key.trim()] = r.value;
+    }
+    return JSON.stringify({ ...item, attributesOverride: attrs });
+  }, []);
+
+  const syncSnapshot = useCallback(
+    (item: ProductItem) => {
+      const cloned = structuredClone(item);
+      const rows = Object.entries(cloned.attributesOverride || {}).map(
+        ([key, value], idx) => ({ id: `ov-${idx}-${key}`, key, value }),
+      );
+      setDraft(cloned);
+      setAttrRows(rows);
+      lastSavedSnapshotRef.current = serializeForDirty(cloned, rows);
+    },
+    [serializeForDirty],
+  );
 
   useEffect(() => {
     if (!product) {
       currentIdRef.current = null;
       lastSavedSnapshotRef.current = '';
       setDraft(null);
+      setAttrRows([]);
       setPreviewImage(null);
+      setEditingVariantId(null);
       return;
     }
 
     if (currentIdRef.current !== product.id) {
       currentIdRef.current = product.id;
-      const cloned = structuredClone(product);
-      setDraft(cloned);
-      lastSavedSnapshotRef.current = JSON.stringify(cloned);
+      syncSnapshot(product);
       setSkuFilter('');
       setPreviewImage(null);
+      setPreviewShowOriginal(false);
+      setEditingVariantId(null);
     } else {
-      // 同一商品因后台轮询更新状态时，只同步服务端状态与错误字段，不覆盖用户正在编辑的草稿
+      // 后台轮询更新状态时，同步到 draft 同时也同步到 lastSavedSnapshotRef，避免误判“未保存修改”
       setDraft((prev) =>
         prev
           ? {
@@ -88,33 +154,62 @@ export function ProductDetailDrawer({
             }
           : prev,
       );
+      if (lastSavedSnapshotRef.current) {
+        try {
+          const snap = JSON.parse(lastSavedSnapshotRef.current) as ProductItem;
+          lastSavedSnapshotRef.current = JSON.stringify({
+            ...snap,
+            status: product.status,
+            lastTaskId: product.lastTaskId,
+            lastError: product.lastError,
+            pddDraftUrl: product.pddDraftUrl,
+          });
+        } catch {
+          // 忽略解析异常
+        }
+      }
     }
-  }, [product]);
+  }, [product, syncSnapshot]);
 
   const isDirty = useMemo(() => {
     if (!draft) return false;
-    return JSON.stringify(draft) !== lastSavedSnapshotRef.current;
-  }, [draft]);
+    return serializeForDirty(draft, attrRows) !== lastSavedSnapshotRef.current;
+  }, [draft, attrRows, serializeForDirty]);
+
+  // 刷新或关闭浏览器标签页时提醒未保存改动
+  useEffect(() => {
+    if (!isDirty) return;
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, [isDirty]);
 
   const handleSave = useCallback(async (): Promise<ProductItem | null> => {
     if (!draft) return null;
     setSaving(true);
     try {
+      const attributesOverride: Record<string, string> = {};
+      for (const r of attrRows) {
+        if (r.key.trim()) attributesOverride[r.key.trim()] = r.value;
+      }
       const saved = await api.updateProduct(draft.id, {
         title: draft.title,
         name: draft.name,
         styleCode: draft.styleCode,
         targetShopId: draft.targetShopId,
         baseGroupPrice: draft.baseGroupPrice,
+        mainImages: draft.mainImages,
+        detailImages: draft.detailImages,
         variants: draft.variants,
         skus: draft.skus,
-        attributesOverride: draft.attributesOverride,
+        attributesOverride,
         notes: draft.notes,
       });
-      setDraft(saved);
-      lastSavedSnapshotRef.current = JSON.stringify(saved);
+      syncSnapshot(saved);
       onUpdated(saved);
-      toast.success('已保存商品标题与 SKU 修改');
+      toast.success('已保存商品修改');
       return saved;
     } catch (err) {
       toast.error(
@@ -124,7 +219,7 @@ export function ProductDetailDrawer({
     } finally {
       setSaving(false);
     }
-  }, [draft, onUpdated, toast]);
+  }, [draft, attrRows, syncSnapshot, onUpdated, toast]);
 
   const requestClose = useCallback(async () => {
     if (previewImage) {
@@ -144,7 +239,6 @@ export function ProductDetailDrawer({
     onClose();
   }, [previewImage, isDirty, confirm, draft?.styleCode, onClose]);
 
-  // 键盘快捷键：Esc 关闭，Ctrl+S 保存
   useEffect(() => {
     if (!draft) return;
     const onKeyDown = (e: KeyboardEvent) => {
@@ -153,23 +247,40 @@ export function ProductDetailDrawer({
         void requestClose();
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
         e.preventDefault();
-        void handleSave();
+        if (isDirty) void handleSave();
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [draft, requestClose, handleSave]);
+  }, [draft, isDirty, requestClose, handleSave]);
 
-  if (!draft) return null;
+  const preflight = useMemo(
+    () => (draft ? checkProductPreflight(draft) : null),
+    [draft],
+  );
 
+  if (!draft || !preflight) return null;
+
+  const activeTpl = templates.find((t) => t.id === draft.templateId) || null;
   const activeSkuCount = draft.skus.filter((s) => s.enabled).length;
   const titleStats = calcPddTitleUnits(draft.title);
   const targetShopId = draft.targetShopId || shops[0]?.id || '';
+  const isBusyQueue = draft.status === 'queued' || draft.status === 'running';
+  const unverified = draft.status === 'draft_saved' && Boolean(draft.lastError);
 
   const handlePushAfterSave = async () => {
     if (!targetShopId) {
       toast.warning('请先选择目标推送店铺');
       return;
+    }
+    if (preflight.errors.length > 0) {
+      const ok = await confirm({
+        title: '存在待修复的上架项',
+        description: `${preflight.errors.join('；')}。仍要继续推入草稿箱吗？`,
+        confirmLabel: '仍要推送',
+        cancelLabel: '先去修改',
+      });
+      if (!ok) return;
     }
     setPushing(true);
     try {
@@ -181,32 +292,27 @@ export function ProductDetailDrawer({
     }
   };
 
-  const handleApplyTemplate = async (
-    templateId: string,
-    skipConfirm = false,
-  ) => {
+  const handleSwitchTemplate = async (templateId: string) => {
     if (!templateId) return;
-    if (!skipConfirm && isDirty) {
-      const ok = await confirm({
-        title: '套用新模板并重算？',
-        description:
-          '套用或重算模板将按规则刷新商品标题及双规格 SKU 价格矩阵，当前未保存的手动调整会被覆盖。',
-        confirmLabel: '确认套用重算',
-        cancelLabel: '取消',
-      });
-      if (!ok) return;
-    }
+    const ok = await confirm({
+      title: '切换模板并重算？',
+      description:
+        '切换模板将按新模板重新生成双规格 SKU 价格与款式加价规则（将保留您当前的自定义标题，如需换标题可点击上方「按模板重生成」）。确定继续？',
+      confirmLabel: '确认切换并重算',
+      cancelLabel: '取消',
+    });
+    if (!ok) return;
     setBusyAction('apply-tpl');
     try {
       const next = await api.applyTemplate(draft.id, {
         templateId,
-        preserveCustomTitle: false,
+        preserveCustomTitle: true,
         baseGroupPrice: draft.baseGroupPrice,
+        resetVariantRules: true,
       });
-      setDraft(next);
-      lastSavedSnapshotRef.current = JSON.stringify(next);
+      syncSnapshot(next);
       onUpdated(next);
-      toast.success('已按模板重算标题和全部双规格 SKU');
+      toast.success('已切换模板并重算全部 SKU（原标题已保留）');
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err));
     } finally {
@@ -214,14 +320,24 @@ export function ProductDetailDrawer({
     }
   };
 
-  const handleReprocessImages = async () => {
-    setBusyAction('reimg');
+  // 「重算价格」严格只重算 SKU 价格，绝不覆盖用户正在编辑的商品标题
+  const handleRecalcPrices = async () => {
+    if (!draft.templateId) return;
+    const currentTitle = draft.title;
+    setBusyAction('reprice');
     try {
-      const next = await api.reprocessImages(draft.id);
-      setDraft(next);
-      lastSavedSnapshotRef.current = JSON.stringify(next);
+      const next = await api.applyTemplate(draft.id, {
+        templateId: draft.templateId,
+        preserveCustomTitle: true,
+        baseGroupPrice: draft.baseGroupPrice,
+        resetVariantRules: false,
+      });
+      syncSnapshot(next);
+      if (currentTitle !== next.title) {
+        setDraft((prev) => (prev ? { ...prev, title: currentTitle } : prev));
+      }
       onUpdated(next);
-      toast.success('已完成图片合规检查与自动优化');
+      toast.success('已按新基准价重算全部 SKU（标题已保留）');
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err));
     } finally {
@@ -229,17 +345,40 @@ export function ProductDetailDrawer({
     }
   };
 
-  const handleRebuildTitle = async () => {
-    setBusyAction('title');
+  const handleReprocessImages = async (rescanFolder: boolean) => {
+    setBusyAction(rescanFolder ? 'rescan' : 'reimg');
     try {
-      const next = await api.rebuildTitle(draft.id);
-      setDraft((prev) => (prev ? { ...prev, title: next.title } : prev));
-      toast.info('已按模板规则重新生成标题（请点击保存生效）');
+      const next = await api.reprocessImages(draft.id, {
+        fitMode,
+        rescanFolder,
+      });
+      syncSnapshot(next);
+      onUpdated(next);
+      toast.success(
+        rescanFolder
+          ? '已同步源文件夹最新图片并完成合规处理'
+          : '已按所选策略重新处理全部图片',
+      );
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err));
     } finally {
       setBusyAction('');
     }
+  };
+
+  // 纯前端预览重生成，不偷偷写库，点击“保存修改”才生效
+  const handleRebuildTitlePreview = () => {
+    if (!activeTpl) {
+      toast.warning('请先绑定一个手机壳模板');
+      return;
+    }
+    const nextTitle = renderTemplateTitlePreview(
+      activeTpl,
+      draft.name,
+      draft.styleCode,
+    );
+    setDraft((prev) => (prev ? { ...prev, title: nextTitle } : prev));
+    toast.info('已按模板重生成标题预览（点击「保存修改」后生效）');
   };
 
   const toggleVariantEnabled = (variantId: string) => {
@@ -260,6 +399,88 @@ export function ProductDetailDrawer({
     });
   };
 
+  const updateVariant = (variantId: string, patch: Partial<ProductVariant>) => {
+    setDraft((prev) => {
+      if (!prev) return prev;
+      const nextVariants = prev.variants.map((v) =>
+        v.id === variantId ? { ...v, ...patch } : v,
+      );
+      const nextSkus =
+        patch.name !== undefined
+          ? prev.skus.map((s) =>
+              s.variantId === variantId ? { ...s, variantName: patch.name! } : s,
+            )
+          : prev.skus;
+      return { ...prev, variants: nextVariants, skus: nextSkus };
+    });
+  };
+
+  const addVariant = () => {
+    const newId = `v-${Date.now().toString(36)}`;
+    const seq = draft.variants.length + 1;
+    const newVar: ProductVariant = {
+      id: newId,
+      name: `新款式${seq}`,
+      code: `S${seq}`,
+      imageId: null,
+      imagePath: draft.mainImages[0]?.processedPath || draft.mainImages[0]?.originalPath || null,
+      priceDelta: 0,
+      enabled: true,
+    };
+    const modelEntries = Array.from(
+      new Map(
+        draft.skus.map((s) => [
+          s.modelId,
+          { modelId: s.modelId, modelName: s.modelName, modelCode: s.modelCode },
+        ]),
+      ).values(),
+    );
+    const base = draft.baseGroupPrice || activeTpl?.baseGroupPrice || 16.8;
+    const markup = activeTpl?.singlePriceMarkup ?? 5;
+    const stock = activeTpl?.defaultStock ?? 999;
+    const addedSkus: ProductSku[] = modelEntries.map((m) => ({
+      id: `sku-${newId}-${m.modelCode}`,
+      variantId: newId,
+      variantName: newVar.name,
+      modelId: m.modelId,
+      modelName: m.modelName,
+      modelCode: m.modelCode,
+      skuCode: `${draft.styleCode}-${newVar.code}-${m.modelCode}`,
+      groupPrice: base,
+      singlePrice: Math.round((base + markup) * 100) / 100,
+      stock,
+      imagePath: newVar.imagePath,
+      enabled: true,
+    }));
+    setDraft((prev) =>
+      prev
+        ? {
+            ...prev,
+            variants: [...prev.variants, newVar],
+            skus: [...prev.skus, ...addedSkus],
+          }
+        : prev,
+    );
+    setEditingVariantId(newId);
+  };
+
+  const removeVariant = (variantId: string) => {
+    if (draft.variants.length <= 1) {
+      toast.warning('至少保留一个款式');
+      return;
+    }
+    setDraft((prev) =>
+      prev
+        ? {
+            ...prev,
+            variants: prev.variants.filter((v) => v.id !== variantId),
+            skus: prev.skus.filter((s) => s.variantId !== variantId),
+          }
+        : prev,
+    );
+    if (editingVariantId === variantId) setEditingVariantId(null);
+  };
+
   const updateSkuField = (
     skuId: string,
     field: keyof ProductSku,
@@ -269,9 +490,22 @@ export function ProductDetailDrawer({
       if (!prev) return prev;
       return {
         ...prev,
-        skus: prev.skus.map((s) =>
-          s.id === skuId ? { ...s, [field]: value } : s,
-        ),
+        skus: prev.skus.map((s) => {
+          if (s.id !== skuId) return s;
+          if (field === 'groupPrice' && typeof value === 'number' && syncSinglePrice) {
+            const diff = Math.max(
+              0.01,
+              Math.round((s.singlePrice - s.groupPrice) * 100) / 100 ||
+                (activeTpl?.singlePriceMarkup ?? 5),
+            );
+            return {
+              ...s,
+              groupPrice: value,
+              singlePrice: Math.round((value + diff) * 100) / 100,
+            };
+          }
+          return { ...s, [field]: value };
+        }),
       };
     });
   };
@@ -283,21 +517,25 @@ export function ProductDetailDrawer({
       .includes(skuFilter.toLowerCase());
   });
 
+  const enabledFilteredCount = filteredSkus.filter((s) => s.enabled).length;
   const allFilteredSkusEnabled =
-    filteredSkus.length > 0 && filteredSkus.every((s) => s.enabled);
+    filteredSkus.length > 0 && enabledFilteredCount === filteredSkus.length;
+  const someFilteredSkusEnabled =
+    enabledFilteredCount > 0 && !allFilteredSkusEnabled;
 
   const toggleAllFilteredSkus = () => {
     const filteredIds = new Set(filteredSkus.map((s) => s.id));
     const nextEnabled = !allFilteredSkusEnabled;
-    setDraft((prev) => {
-      if (!prev) return prev;
-      return {
-        ...prev,
-        skus: prev.skus.map((s) =>
-          filteredIds.has(s.id) ? { ...s, enabled: nextEnabled } : s,
-        ),
-      };
-    });
+    setDraft((prev) =>
+      prev
+        ? {
+            ...prev,
+            skus: prev.skus.map((s) =>
+              filteredIds.has(s.id) ? { ...s, enabled: nextEnabled } : s,
+            ),
+          }
+        : prev,
+    );
   };
 
   const applyBatchPriceAndStock = () => {
@@ -327,19 +565,26 @@ export function ProductDetailDrawer({
           if (!matchIds.has(s.id)) return s;
           let nextGroup = s.groupPrice;
           let nextSingle = s.singlePrice;
-          const diff = Math.max(0, s.singlePrice - s.groupPrice);
+          const diff = Math.max(0.01, s.singlePrice - s.groupPrice);
 
-          if (p !== null && !Number.isNaN(p)) {
+          if (p !== null && Number.isFinite(p)) {
             if (batchMode === 'set' && p > 0) {
               nextGroup = p;
-              nextSingle = Math.round((nextGroup + diff) * 100) / 100;
             } else if (batchMode === 'delta') {
+              nextGroup = Math.max(0.01, Math.round((s.groupPrice + p) * 100) / 100);
+            } else if (batchMode === 'percent') {
               nextGroup = Math.max(
                 0.01,
-                Math.round((s.groupPrice + p) * 100) / 100,
+                Math.round(s.groupPrice * (1 + p / 100) * 100) / 100,
               );
-              nextSingle = Math.round((nextGroup + diff) * 100) / 100;
+            } else if (batchMode === 'ending') {
+              const frac = p >= 1 ? (p % 10) / 10 : Math.max(0, Math.min(0.99, p));
+              nextGroup = Math.max(
+                0.01,
+                Math.round((Math.floor(s.groupPrice) + frac) * 100) / 100,
+              );
             }
+            nextSingle = Math.round((nextGroup + diff) * 100) / 100;
           }
 
           return {
@@ -347,12 +592,12 @@ export function ProductDetailDrawer({
             groupPrice: nextGroup,
             singlePrice: nextSingle,
             stock:
-              st !== null && !Number.isNaN(st) && st >= 0 ? st : s.stock,
+              st !== null && Number.isFinite(st) && st >= 0 ? Math.round(st) : s.stock,
           };
         }),
       };
     });
-    toast.success(`已批量调整 ${matchIds.size} 条启用 SKU（记得按 Ctrl+S 保存）`);
+    toast.success(`已批量调整 ${matchIds.size} 条启用 SKU（按 Ctrl+S 保存）`);
   };
 
   const handleCellKeyDown = (
@@ -362,18 +607,41 @@ export function ProductDetailDrawer({
   ) => {
     if (e.key === 'Enter' || e.key === 'ArrowDown') {
       e.preventDefault();
-      const target = skuInputRefs.current.get(`${rowIdx + 1}:${colKey}`);
-      target?.focus();
-      target?.select();
+      skuInputRefs.current.get(`${rowIdx + 1}:${colKey}`)?.focus();
     } else if (e.key === 'ArrowUp') {
       e.preventDefault();
-      const target = skuInputRefs.current.get(`${rowIdx - 1}:${colKey}`);
-      target?.focus();
-      target?.select();
+      skuInputRefs.current.get(`${rowIdx - 1}:${colKey}`)?.focus();
     }
   };
 
-  const isBusyQueue = draft.status === 'queued' || draft.status === 'running';
+  const moveMainImage = (idx: number, delta: number) => {
+    const target = idx + delta;
+    if (target < 0 || target >= draft.mainImages.length) return;
+    const list = [...draft.mainImages];
+    const [moved] = list.splice(idx, 1);
+    list.splice(target, 0, moved);
+    setDraft({ ...draft, mainImages: list });
+  };
+
+  const setMainImageCover = (idx: number) => {
+    if (idx <= 0) return;
+    const list = [...draft.mainImages];
+    const [moved] = list.splice(idx, 1);
+    list.unshift(moved);
+    setDraft({ ...draft, mainImages: list });
+    toast.info('已设为第 1 张主图（记得保存修改）');
+  };
+
+  const removeImage = (role: 'main' | 'detail', id: string) => {
+    if (role === 'main') {
+      setDraft({ ...draft, mainImages: draft.mainImages.filter((i) => i.id !== id) });
+    } else {
+      setDraft({
+        ...draft,
+        detailImages: draft.detailImages.filter((i) => i.id !== id),
+      });
+    }
+  };
 
   return (
     <div
@@ -382,51 +650,71 @@ export function ProductDetailDrawer({
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-5xl bg-white h-full shadow-[-20px_0_60px_-15px_rgba(15,23,42,0.22)] flex flex-col animate-drawer-in"
+        className="w-full max-w-5xl bg-white h-full shadow-[-20px_0_60px_-15px_rgba(15,23,42,0.24)] flex flex-col animate-drawer-in"
       >
-        {/* Sticky Glass Header */}
-        <div className="px-6 py-4 border-b border-slate-200/80 flex items-center justify-between bg-white/90 backdrop-blur-md shrink-0">
-          <div className="flex items-center gap-3 min-w-0">
-            <span className="px-2.5 py-1 rounded-lg bg-slate-100 text-slate-800 text-xs font-mono font-semibold">
+        {/* Sticky Header */}
+        <div className="px-6 py-4 border-b border-slate-200/80 flex items-center justify-between gap-3 bg-white/95 backdrop-blur-md shrink-0">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <span className="px-2.5 py-1 rounded-lg bg-slate-100 text-slate-800 text-xs font-mono font-semibold shrink-0">
               {draft.styleCode}
             </span>
             <h2 className="text-base font-semibold text-slate-900 truncate">
               {draft.name}
             </h2>
-            <ProductStatusBadge status={draft.status} />
+            <ProductStatusBadge status={draft.status} unverified={unverified} />
             {isDirty && (
-              <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-amber-50 text-amber-700 border border-amber-200 text-[11px] font-medium whitespace-nowrap">
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-amber-50 text-amber-800 border border-amber-200 text-xs font-medium whitespace-nowrap">
                 <span className="w-1.5 h-1.5 rounded-full bg-amber-500" />
-                未保存修改
+                未保存
               </span>
             )}
           </div>
           <div className="flex items-center gap-2 shrink-0">
+            {draft.pddDraftUrl && (
+              <button
+                type="button"
+                onClick={() => void onOpenDraft(draft.targetShopId, draft.pddDraftUrl)}
+                className="btn-secondary inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium"
+              >
+                <ExternalLink className="w-3.5 h-3.5" />
+                打开草稿
+              </button>
+            )}
             <button
               type="button"
               onClick={() => void handleSave()}
               disabled={saving || !isDirty}
-              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-slate-900 text-white text-xs font-medium hover:bg-slate-800 disabled:opacity-40 transition-colors"
+              className="btn-dark inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl text-xs font-medium disabled:opacity-40"
               title="快捷键 Ctrl+S"
             >
-              <Save className="w-3.5 h-3.5" />
+              {saving ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Save className="w-3.5 h-3.5" />
+              )}
               {saving ? '保存中...' : '保存修改'}
             </button>
             <button
               type="button"
               onClick={() => void handlePushAfterSave()}
               disabled={!targetShopId || pushing || isBusyQueue}
-              className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-xl bg-[#e02e24] text-white text-xs font-semibold hover:bg-[#c8231a] disabled:opacity-45 shadow-xs transition-colors"
+              className="btn-primary inline-flex items-center gap-1.5 px-4 py-1.5 rounded-xl text-xs font-semibold disabled:opacity-45"
               title={isDirty ? '将自动先保存修改再加入草稿箱队列' : ''}
             >
-              <Rocket className="w-3.5 h-3.5" />
+              {pushing ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Rocket className="w-3.5 h-3.5" />
+              )}
               {pushing
                 ? '提交中...'
                 : isBusyQueue
                   ? '队列处理中'
                   : isDirty
                     ? '保存并推草稿箱'
-                    : '推入草稿箱'}
+                    : draft.status === 'draft_saved'
+                      ? '再次推草稿箱'
+                      : '推入草稿箱'}
             </button>
             <button
               type="button"
@@ -442,9 +730,32 @@ export function ProductDetailDrawer({
         {/* Body */}
         <div className="flex-1 overflow-y-auto p-6 space-y-5">
           {draft.lastError && (
-            <div className="px-4 py-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs leading-relaxed">
-              <strong>上次执行异常：</strong>
+            <div
+              className={`px-4 py-3 rounded-xl border text-xs leading-relaxed ${
+                unverified
+                  ? 'bg-amber-50 border-amber-200 text-amber-900'
+                  : 'bg-rose-50 border-rose-200 text-rose-800'
+              }`}
+            >
+              <strong>{unverified ? '待核实提醒：' : '上次执行异常：'}</strong>
               {draft.lastError}
+            </div>
+          )}
+
+          {(preflight.errors.length > 0 || preflight.warnings.length > 0) && (
+            <div className="px-4 py-2.5 rounded-xl bg-amber-50/80 border border-amber-200/90 text-xs space-y-1">
+              {preflight.errors.map((err, i) => (
+                <div key={`e-${i}`} className="text-rose-700 font-medium flex items-center gap-1.5">
+                  <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                  {err}
+                </div>
+              ))}
+              {preflight.warnings.map((w, i) => (
+                <div key={`w-${i}`} className="text-amber-800 flex items-center gap-1.5">
+                  <AlertTriangle className="w-3.5 h-3.5 shrink-0 opacity-75" />
+                  {w}
+                </div>
+              ))}
             </div>
           )}
 
@@ -455,27 +766,39 @@ export function ProductDetailDrawer({
                 <label className="text-xs font-semibold text-slate-700">
                   拼多多商品标题
                 </label>
-                <div className="flex items-center gap-3">
+                <div className="flex flex-wrap items-center gap-3">
                   <span
                     className={`text-xs font-medium tabular-nums ${
                       titleStats.isOver
                         ? 'text-rose-600 font-semibold'
                         : titleStats.isNear
-                          ? 'text-amber-600'
-                          : 'text-slate-500'
+                          ? 'text-amber-700'
+                          : 'text-slate-600'
                     }`}
                   >
-                    等效 {titleStats.units} / {titleStats.maxUnits} 字符（约{' '}
-                    {Math.ceil(titleStats.units / 2)} 汉字）
+                    {titleStats.units} / {titleStats.maxUnits} 字符（{titleStats.remainingLabel}）
                   </span>
+                  {titleStats.isOver && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDraft({ ...draft, title: compactPddTitle(draft.title, 60) });
+                        toast.info('已智能精简至 60 字符以内');
+                      }}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-rose-100 text-rose-700 hover:bg-rose-200 text-xs font-semibold"
+                    >
+                      <Scissors className="w-3 h-3" />
+                      一键精简
+                    </button>
+                  )}
                   <button
                     type="button"
-                    onClick={() => void handleRebuildTitle()}
-                    disabled={busyAction === 'title' || !draft.templateId}
-                    className="inline-flex items-center gap-1 text-xs text-sky-600 hover:text-sky-800 font-medium disabled:opacity-40"
+                    onClick={handleRebuildTitlePreview}
+                    disabled={!draft.templateId}
+                    className="inline-flex items-center gap-1 text-xs text-sky-700 hover:text-sky-900 font-medium disabled:opacity-40"
                   >
                     <Wand2 className="w-3.5 h-3.5" />
-                    按模板重生成标题
+                    按模板重生成
                   </button>
                 </div>
               </div>
@@ -483,13 +806,11 @@ export function ProductDetailDrawer({
                 type="text"
                 value={draft.title}
                 onChange={(e) => setDraft({ ...draft, title: e.target.value })}
-                className={`w-full px-3.5 py-2 rounded-xl border bg-white text-sm focus:outline-none focus:ring-2 ${
-                  titleStats.isOver
-                    ? 'border-rose-300 focus:ring-rose-500/25'
-                    : 'border-slate-300 focus:ring-slate-900/15'
+                className={`input-base w-full px-3.5 py-2 text-sm ${
+                  titleStats.isOver ? 'border-rose-300 bg-rose-50/20' : ''
                 }`}
               />
-              <div className="h-1 w-full bg-slate-200/70 rounded-full mt-2 overflow-hidden">
+              <div className="h-1 w-full bg-slate-200/80 rounded-full mt-2 overflow-hidden">
                 <div
                   className={`h-full transition-all ${
                     titleStats.isOver
@@ -511,8 +832,9 @@ export function ProductDetailDrawer({
               </label>
               <select
                 value={draft.templateId || ''}
-                onChange={(e) => void handleApplyTemplate(e.target.value)}
-                className="w-full px-3 py-2 rounded-xl border border-slate-300 bg-white text-xs"
+                disabled={busyAction === 'apply-tpl'}
+                onChange={(e) => void handleSwitchTemplate(e.target.value)}
+                className="select-base w-full pl-3 py-2 text-xs"
               >
                 <option value="">-- 请选择模板 --</option>
                 {templates.map((t) => (
@@ -532,8 +854,9 @@ export function ProductDetailDrawer({
                 onChange={(e) =>
                   setDraft({ ...draft, targetShopId: e.target.value || null })
                 }
-                className="w-full px-3 py-2 rounded-xl border border-slate-300 bg-white text-xs"
+                className="select-base w-full pl-3 py-2 text-xs"
               >
+                <option value="">-- 推送时按工作台所选 --</option>
                 {shops.map((s) => (
                   <option key={s.id} value={s.id}>
                     {s.name}
@@ -547,29 +870,26 @@ export function ProductDetailDrawer({
                 本款基准拼单价（留空按模板）
               </label>
               <div className="flex gap-2">
-                <input
-                  type="number"
+                <NumberInput
+                  allowEmpty
+                  min={0.01}
                   step="0.1"
                   placeholder="沿用模板默认"
-                  value={draft.baseGroupPrice ?? ''}
-                  onChange={(e) =>
-                    setDraft({
-                      ...draft,
-                      baseGroupPrice: e.target.value
-                        ? Number(e.target.value)
-                        : null,
-                    })
-                  }
-                  className="w-full px-3 py-2 rounded-xl border border-slate-300 bg-white text-xs tabular-nums"
+                  value={draft.baseGroupPrice}
+                  onChange={(val) => setDraft({ ...draft, baseGroupPrice: val })}
+                  className="input-base w-full px-3 py-2 text-xs"
                 />
                 {draft.templateId && (
                   <button
                     type="button"
-                    onClick={() =>
-                      void handleApplyTemplate(draft.templateId!, true)
-                    }
-                    className="px-3 py-2 rounded-xl border border-slate-300 bg-white text-xs font-medium hover:bg-slate-100 whitespace-nowrap"
+                    disabled={busyAction === 'reprice'}
+                    onClick={() => void handleRecalcPrices()}
+                    className="btn-secondary inline-flex items-center gap-1 px-3 py-2 rounded-xl text-xs font-medium whitespace-nowrap"
+                    title="仅重算 SKU 价格，不会覆盖当前标题"
                   >
+                    {busyAction === 'reprice' && (
+                      <Loader2 className="w-3 h-3 animate-spin" />
+                    )}
                     重算价格
                   </button>
                 )}
@@ -584,7 +904,7 @@ export function ProductDetailDrawer({
               onClick={() => setActiveTab('sku')}
               className={`pb-2.5 text-xs font-semibold border-b-2 transition-colors tabular-nums ${
                 activeTab === 'sku'
-                  ? 'border-[#e02e24] text-[#e02e24]'
+                  ? 'border-[#e02e24] text-[#d4261c]'
                   : 'border-transparent text-slate-500 hover:text-slate-800'
               }`}
             >
@@ -595,134 +915,216 @@ export function ProductDetailDrawer({
               onClick={() => setActiveTab('images')}
               className={`pb-2.5 text-xs font-semibold border-b-2 transition-colors tabular-nums ${
                 activeTab === 'images'
-                  ? 'border-[#e02e24] text-[#e02e24]'
+                  ? 'border-[#e02e24] text-[#d4261c]'
                   : 'border-transparent text-slate-500 hover:text-slate-800'
               }`}
             >
-              图片合规与预览（{draft.imageCheckSummary.total} 张）
+              图片排序与合规（{draft.mainImages.length + draft.detailImages.length} 张）
             </button>
             <button
               type="button"
               onClick={() => setActiveTab('attrs')}
               className={`pb-2.5 text-xs font-semibold border-b-2 transition-colors ${
                 activeTab === 'attrs'
-                  ? 'border-[#e02e24] text-[#e02e24]'
+                  ? 'border-[#e02e24] text-[#d4261c]'
                   : 'border-transparent text-slate-500 hover:text-slate-800'
               }`}
             >
-              源文件夹与运营备注
+              基本信息、属性覆写与备注
             </button>
           </div>
 
           {activeTab === 'sku' && (
             <div className="space-y-4">
-              {/* Interactive First Spec: Variants */}
+              {/* First Spec: Variants (editable) */}
               <div>
                 <div className="flex items-center justify-between mb-2">
                   <h3 className="text-xs font-semibold text-slate-800">
-                    第一规格：款式 / 图案（{draft.variants.length} 种，点击卡片可一键启停该款全机型）
+                    第一规格：款式 / 图案（{draft.variants.filter((v) => v.enabled).length}/{draft.variants.length} 启用）
                   </h3>
-                  <span className="text-[11px] text-slate-500 tabular-nums">
-                    已启用 {draft.variants.filter((v) => v.enabled).length} 款
-                  </span>
+                  <button
+                    type="button"
+                    onClick={addVariant}
+                    className="inline-flex items-center gap-1 text-xs font-medium text-sky-700 hover:text-sky-900"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    新增款式
+                  </button>
                 </div>
-                <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-2.5">
-                  {draft.variants.map((v) => (
-                    <button
-                      key={v.id}
-                      type="button"
-                      onClick={() => toggleVariantEnabled(v.id)}
-                      className={`p-2.5 rounded-xl border text-left flex items-center gap-2.5 transition-all ${
-                        v.enabled
-                          ? 'bg-white border-slate-200 hover:border-slate-300 shadow-2xs'
-                          : 'bg-slate-100/80 border-slate-200 opacity-55'
-                      }`}
-                    >
-                      {v.imagePath ? (
-                        <img
-                          src={fileUrl(v.imagePath)}
-                          alt={v.name}
-                          className="w-11 h-11 rounded-lg object-cover border border-slate-200 shrink-0"
-                        />
-                      ) : (
-                        <div className="w-11 h-11 rounded-lg bg-slate-100 flex items-center justify-center shrink-0">
-                          <ImageIcon className="w-4 h-4 text-slate-400" />
-                        </div>
-                      )}
-                      <div className="min-w-0 flex-1">
-                        <div className="text-xs font-semibold text-slate-800 truncate">
-                          {v.name}
-                        </div>
-                        <div className="text-[11px] text-slate-500 font-mono tabular-nums">
-                          {v.code} {v.priceDelta ? `(+¥${v.priceDelta})` : ''}
-                        </div>
-                      </div>
-                      <span
-                        className={`w-4 h-4 rounded flex items-center justify-center border shrink-0 ${
+                <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-2.5">
+                  {draft.variants.map((v) => {
+                    const isEditing = editingVariantId === v.id;
+                    return (
+                      <div
+                        key={v.id}
+                        className={`p-2.5 rounded-xl border transition-all ${
                           v.enabled
-                            ? 'bg-emerald-500 border-emerald-500 text-white'
-                            : 'border-slate-300 bg-white'
+                            ? 'bg-white border-slate-200 hover:border-slate-300'
+                            : 'bg-slate-100/80 border-slate-200 opacity-60'
                         }`}
                       >
-                        {v.enabled && <Check className="w-3 h-3" />}
-                      </span>
-                    </button>
-                  ))}
+                        <div className="flex items-center gap-2.5">
+                          <AppCheckbox
+                            tone="emerald"
+                            checked={v.enabled}
+                            onChange={() => toggleVariantEnabled(v.id)}
+                            title="一键启停该款全部机型"
+                          />
+                          {v.imagePath ? (
+                            <img
+                              src={fileUrl(v.imagePath)}
+                              alt={v.name}
+                              className="w-10 h-10 rounded-lg object-contain bg-white border border-slate-200 shrink-0"
+                            />
+                          ) : (
+                            <div className="w-10 h-10 rounded-lg bg-slate-100 flex items-center justify-center shrink-0">
+                              <ImageIcon className="w-4 h-4 text-slate-400" />
+                            </div>
+                          )}
+                          <div className="min-w-0 flex-1">
+                            <div className="text-xs font-semibold text-slate-800 truncate">
+                              {v.name}
+                            </div>
+                            <div className="text-xs text-slate-500 font-mono tabular-nums">
+                              {v.code} {v.priceDelta ? `(+¥${v.priceDelta})` : ''}
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setEditingVariantId(isEditing ? null : v.id)
+                            }
+                            className="p-1 rounded-md text-slate-400 hover:text-slate-800 hover:bg-slate-100"
+                            title="编辑款式名、编码与加价"
+                          >
+                            <Pencil className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => removeVariant(v.id)}
+                            className="p-1 rounded-md text-slate-400 hover:text-rose-600 hover:bg-rose-50"
+                            title="删除该款式"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+
+                        {isEditing && (
+                          <div className="mt-2.5 pt-2 border-t border-slate-100 grid grid-cols-3 gap-1.5 text-xs">
+                            <input
+                              type="text"
+                              value={v.name}
+                              placeholder="款式名"
+                              onChange={(e) =>
+                                updateVariant(v.id, { name: e.target.value })
+                              }
+                              className="input-base col-span-3 px-2 py-1 text-xs"
+                            />
+                            <input
+                              type="text"
+                              value={v.code}
+                              placeholder="编码"
+                              onChange={(e) =>
+                                updateVariant(v.id, {
+                                  code: e.target.value.toUpperCase(),
+                                })
+                              }
+                              className="input-base col-span-2 px-2 py-1 text-xs font-mono"
+                            />
+                            <NumberInput
+                              step="0.5"
+                              placeholder="加价"
+                              value={v.priceDelta}
+                              onChange={(val) =>
+                                updateVariant(v.id, { priceDelta: val ?? 0 })
+                              }
+                              className="input-base px-2 py-1 text-xs"
+                              title="相对基准价加价 (¥)"
+                            />
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
                 </div>
               </div>
 
               {/* SKU Batch Toolbar */}
-              <div className="flex flex-wrap items-center justify-between gap-3 card-inset p-3">
-                <div className="relative">
-                  <input
-                    type="text"
-                    placeholder="过滤款式、机型或编码（如 Pro Max / 磁吸）..."
-                    value={skuFilter}
-                    onChange={(e) => setSkuFilter(e.target.value)}
-                    className="px-3 py-1.5 pr-7 rounded-lg border border-slate-300 bg-white text-xs w-64"
-                  />
-                  {skuFilter && (
-                    <button
-                      type="button"
-                      onClick={() => setSkuFilter('')}
-                      className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700"
-                    >
-                      <X className="w-3.5 h-3.5" />
-                    </button>
-                  )}
+              <div className="flex flex-wrap items-center justify-between gap-2.5 card-inset p-3">
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <div className="relative">
+                    <input
+                      type="text"
+                      placeholder="过滤款式、机型或编码..."
+                      value={skuFilter}
+                      onChange={(e) => setSkuFilter(e.target.value)}
+                      className="input-base px-3 py-1.5 pr-7 text-xs w-52"
+                    />
+                    {skuFilter && (
+                      <button
+                        type="button"
+                        onClick={() => setSkuFilter('')}
+                        className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                  </div>
+                  <label className="inline-flex items-center gap-1.5 text-xs text-slate-700 cursor-pointer select-none">
+                    <AppCheckbox
+                      size="sm"
+                      checked={syncSinglePrice}
+                      onChange={() => setSyncSinglePrice((v) => !v)}
+                    />
+                    <Link2 className="w-3.5 h-3.5 text-slate-500" />
+                    改拼单价联动单买价
+                  </label>
                 </div>
-                <div className="flex flex-wrap items-center gap-2">
+
+                <div className="flex flex-wrap items-center gap-1.5">
                   <select
                     value={batchMode}
                     onChange={(e) =>
-                      setBatchMode(e.target.value as 'delta' | 'set')
+                      setBatchMode(e.target.value as BatchPriceMode)
                     }
-                    className="px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-xs text-slate-700"
+                    className="select-base pl-2.5 py-1.5 text-xs"
                   >
-                    <option value="delta">保留差价 · 整体涨/降 (±¥)</option>
-                    <option value="set">统一改为固定拼单价</option>
+                    <option value="delta">整体涨/降 (±¥)</option>
+                    <option value="percent">按比例涨/降 (±%)</option>
+                    <option value="set">统一固定拼单价</option>
+                    <option value="ending">尾数美化 (如 0.9)</option>
                   </select>
                   <input
                     type="number"
-                    step="0.5"
-                    placeholder={batchMode === 'delta' ? '如 +2 或 -1' : '固定价'}
+                    step="0.1"
+                    onWheel={(e) => e.currentTarget.blur()}
+                    placeholder={
+                      batchMode === 'delta'
+                        ? '+2 或 -1'
+                        : batchMode === 'percent'
+                          ? '+10 或 -5'
+                          : batchMode === 'ending'
+                            ? '0.9 / 0.8'
+                            : '固定价'
+                    }
                     value={batchGroupPrice}
                     onChange={(e) => setBatchGroupPrice(e.target.value)}
-                    className="px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-xs w-28 tabular-nums"
+                    className="input-base px-2.5 py-1.5 text-xs w-24 tabular-nums"
                   />
                   <input
                     type="number"
+                    onWheel={(e) => e.currentTarget.blur()}
                     placeholder="批量库存"
                     value={batchStock}
                     onChange={(e) => setBatchStock(e.target.value)}
-                    className="px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-xs w-24 tabular-nums"
+                    className="input-base px-2.5 py-1.5 text-xs w-22 tabular-nums"
                   />
                   <button
                     type="button"
                     onClick={applyBatchPriceAndStock}
-                    className="px-3 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-medium hover:bg-slate-800"
+                    className="btn-dark px-3 py-1.5 rounded-xl text-xs font-medium"
                   >
-                    应用到筛选启用项
+                    应用到启用项
                   </button>
                 </div>
               </div>
@@ -731,17 +1133,19 @@ export function ProductDetailDrawer({
               <div className="border border-slate-200 rounded-xl overflow-hidden">
                 <div className="max-h-[380px] overflow-y-auto">
                   <table className="w-full text-left border-collapse text-xs">
-                    <thead className="bg-slate-100 text-slate-600 sticky top-0 z-10">
+                    <thead className="bg-slate-100 text-slate-600 sticky top-0 z-10 border-b border-slate-200">
                       <tr>
-                        <th className="py-2.5 px-3 w-14">
-                          <label className="inline-flex items-center gap-1.5 cursor-pointer select-none">
-                            <input
-                              type="checkbox"
+                        <th className="py-2.5 px-3 w-16">
+                          <div className="inline-flex items-center gap-1.5">
+                            <AppCheckbox
+                              size="sm"
                               checked={allFilteredSkusEnabled}
+                              indeterminate={someFilteredSkusEnabled}
                               onChange={toggleAllFilteredSkus}
+                              title="全选 / 取消全选当前筛选 SKU"
                             />
                             <span>启用</span>
-                          </label>
+                          </div>
                         </th>
                         <th className="py-2.5 px-3">款式 / 颜色</th>
                         <th className="py-2.5 px-3">适用机型</th>
@@ -752,112 +1156,109 @@ export function ProductDetailDrawer({
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100 bg-white">
-                      {filteredSkus.map((sku, rIdx) => (
-                        <tr
-                          key={sku.id}
-                          className={sku.enabled ? '' : 'bg-slate-50 opacity-55'}
-                        >
-                          <td className="py-2 px-3">
-                            <input
-                              type="checkbox"
-                              checked={sku.enabled}
-                              onChange={(e) =>
-                                updateSkuField(sku.id, 'enabled', e.target.checked)
-                              }
-                            />
-                          </td>
-                          <td className="py-2 px-3 font-medium text-slate-800">
-                            {sku.variantName}
-                          </td>
-                          <td className="py-2 px-3 text-slate-600">
-                            {sku.modelName}
-                          </td>
-                          <td className="py-2 px-3">
-                            <input
-                              ref={(el) => {
-                                if (el)
-                                  skuInputRefs.current.set(`${rIdx}:group`, el);
-                                else skuInputRefs.current.delete(`${rIdx}:group`);
-                              }}
-                              type="number"
-                              step="0.1"
-                              value={sku.groupPrice}
-                              onKeyDown={(e) =>
-                                handleCellKeyDown(e, rIdx, 'group')
-                              }
-                              onChange={(e) =>
-                                updateSkuField(
-                                  sku.id,
-                                  'groupPrice',
-                                  Number(e.target.value),
-                                )
-                              }
-                              className="w-full px-2 py-1 border border-slate-200 rounded tabular-nums focus:outline-none focus:border-slate-900"
-                            />
-                          </td>
-                          <td className="py-2 px-3">
-                            <input
-                              ref={(el) => {
-                                if (el)
-                                  skuInputRefs.current.set(`${rIdx}:single`, el);
-                                else skuInputRefs.current.delete(`${rIdx}:single`);
-                              }}
-                              type="number"
-                              step="0.1"
-                              value={sku.singlePrice}
-                              onKeyDown={(e) =>
-                                handleCellKeyDown(e, rIdx, 'single')
-                              }
-                              onChange={(e) =>
-                                updateSkuField(
-                                  sku.id,
-                                  'singlePrice',
-                                  Number(e.target.value),
-                                )
-                              }
-                              className="w-full px-2 py-1 border border-slate-200 rounded tabular-nums focus:outline-none focus:border-slate-900"
-                            />
-                          </td>
-                          <td className="py-2 px-3">
-                            <input
-                              ref={(el) => {
-                                if (el)
-                                  skuInputRefs.current.set(`${rIdx}:stock`, el);
-                                else skuInputRefs.current.delete(`${rIdx}:stock`);
-                              }}
-                              type="number"
-                              value={sku.stock}
-                              onKeyDown={(e) =>
-                                handleCellKeyDown(e, rIdx, 'stock')
-                              }
-                              onChange={(e) =>
-                                updateSkuField(
-                                  sku.id,
-                                  'stock',
-                                  Number(e.target.value),
-                                )
-                              }
-                              className="w-full px-2 py-1 border border-slate-200 rounded tabular-nums focus:outline-none focus:border-slate-900"
-                            />
-                          </td>
-                          <td className="py-2 px-3">
-                            <input
-                              type="text"
-                              value={sku.skuCode}
-                              onChange={(e) =>
-                                updateSkuField(sku.id, 'skuCode', e.target.value)
-                              }
-                              className="w-full px-2 py-1 border border-slate-200 rounded font-mono focus:outline-none focus:border-slate-900"
-                            />
-                          </td>
-                        </tr>
-                      ))}
+                      {filteredSkus.map((sku, rIdx) => {
+                        const badPrice = preflight.invertedPriceSkuIds.has(sku.id);
+                        const dupCode = preflight.duplicateSkuIds.has(sku.id);
+                        return (
+                          <tr
+                            key={sku.id}
+                            className={
+                              !sku.enabled
+                                ? 'bg-slate-50 opacity-55'
+                                : badPrice
+                                  ? 'bg-rose-50/45'
+                                  : ''
+                            }
+                          >
+                            <td className="py-2 px-3">
+                              <AppCheckbox
+                                size="sm"
+                                checked={sku.enabled}
+                                onChange={() =>
+                                  updateSkuField(sku.id, 'enabled', !sku.enabled)
+                                }
+                              />
+                            </td>
+                            <td className="py-2 px-3 font-medium text-slate-800">
+                              {sku.variantName}
+                            </td>
+                            <td className="py-2 px-3 text-slate-600">
+                              {sku.modelName}
+                            </td>
+                            <td className="py-2 px-3">
+                              <NumberInput
+                                ref={(el) => {
+                                  if (el) skuInputRefs.current.set(`${rIdx}:group`, el);
+                                  else skuInputRefs.current.delete(`${rIdx}:group`);
+                                }}
+                                step="0.1"
+                                min={0.01}
+                                value={sku.groupPrice}
+                                onKeyDown={(e) => handleCellKeyDown(e, rIdx, 'group')}
+                                onChange={(val) =>
+                                  updateSkuField(sku.id, 'groupPrice', val ?? 0)
+                                }
+                                className={`w-full px-2 py-1 border rounded-lg focus:outline-none focus:border-slate-900 ${
+                                  badPrice ? 'border-rose-400 bg-white' : 'border-slate-200'
+                                }`}
+                              />
+                            </td>
+                            <td className="py-2 px-3">
+                              <NumberInput
+                                ref={(el) => {
+                                  if (el) skuInputRefs.current.set(`${rIdx}:single`, el);
+                                  else skuInputRefs.current.delete(`${rIdx}:single`);
+                                }}
+                                step="0.1"
+                                min={0.01}
+                                value={sku.singlePrice}
+                                onKeyDown={(e) => handleCellKeyDown(e, rIdx, 'single')}
+                                onChange={(val) =>
+                                  updateSkuField(sku.id, 'singlePrice', val ?? 0)
+                                }
+                                className={`w-full px-2 py-1 border rounded-lg focus:outline-none focus:border-slate-900 ${
+                                  badPrice ? 'border-rose-400 bg-white' : 'border-slate-200'
+                                }`}
+                              />
+                            </td>
+                            <td className="py-2 px-3">
+                              <NumberInput
+                                ref={(el) => {
+                                  if (el) skuInputRefs.current.set(`${rIdx}:stock`, el);
+                                  else skuInputRefs.current.delete(`${rIdx}:stock`);
+                                }}
+                                integer
+                                min={0}
+                                value={sku.stock}
+                                onKeyDown={(e) => handleCellKeyDown(e, rIdx, 'stock')}
+                                onChange={(val) =>
+                                  updateSkuField(sku.id, 'stock', val ?? 0)
+                                }
+                                className="w-full px-2 py-1 border border-slate-200 rounded-lg focus:outline-none focus:border-slate-900"
+                              />
+                            </td>
+                            <td className="py-2 px-3">
+                              <input
+                                type="text"
+                                value={sku.skuCode}
+                                title={dupCode ? '商家编码与同商品其他 SKU 重复' : ''}
+                                onChange={(e) =>
+                                  updateSkuField(sku.id, 'skuCode', e.target.value)
+                                }
+                                className={`w-full px-2 py-1 border rounded-lg font-mono focus:outline-none focus:border-slate-900 ${
+                                  dupCode ? 'border-amber-400 bg-amber-50/40' : 'border-slate-200'
+                                }`}
+                              />
+                            </td>
+                          </tr>
+                        );
+                      })}
                     </tbody>
                   </table>
                 </div>
               </div>
-              <div className="text-[11px] text-slate-400 text-right">
-                小技巧：在拼单价、单买价、库存框内按 Enter 或 ↓ 可竖向连贯录下一行
+              <div className="text-xs text-slate-500 text-right">
+                小技巧：在拼单价、单买价、库存框内按 Enter 或 ↑/↓ 可竖向连贯录下一行，滚轮不会误改数值
               </div>
             </div>
           )}
@@ -865,14 +1266,14 @@ export function ProductDetailDrawer({
           {activeTab === 'images' && (
             <div className="space-y-5">
               <div className="flex flex-wrap items-center justify-between gap-3 card-inset p-3.5">
-                <div className="flex items-center gap-4 text-xs tabular-nums">
+                <div className="flex flex-wrap items-center gap-4 text-xs tabular-nums">
                   <span className="inline-flex items-center gap-1 text-emerald-700 font-medium">
                     <CheckCircle2 className="w-4 h-4" />
                     原图合规: {draft.imageCheckSummary.compliant}
                   </span>
                   <span className="inline-flex items-center gap-1 text-sky-700 font-medium">
                     <Wand2 className="w-4 h-4" />
-                    自动合规修图: {draft.imageCheckSummary.fixed}
+                    自动修图: {draft.imageCheckSummary.fixed}
                   </span>
                   {draft.imageCheckSummary.errors > 0 && (
                     <span className="inline-flex items-center gap-1 text-rose-700 font-medium">
@@ -881,71 +1282,143 @@ export function ProductDetailDrawer({
                     </span>
                   )}
                 </div>
-                <button
-                  type="button"
-                  onClick={() => void handleReprocessImages()}
-                  disabled={busyAction === 'reimg'}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white border border-slate-300 text-xs font-medium hover:bg-slate-100"
-                >
-                  <RefreshCw className="w-3.5 h-3.5" />
-                  {busyAction === 'reimg' ? '处理中...' : '重新检查并合规处理'}
-                </button>
-              </div>
-
-              {draft.imageCheckSummary.warnings.length > 0 && (
-                <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-amber-800 text-xs space-y-1">
-                  {draft.imageCheckSummary.warnings.map((w, idx) => (
-                    <div key={idx}>• {w}</div>
-                  ))}
+                <div className="flex flex-wrap items-center gap-2">
+                  <select
+                    value={fitMode}
+                    onChange={(e) => setFitMode(e.target.value as ImageFitMode)}
+                    className="select-base pl-3 py-1.5 text-xs"
+                  >
+                    {FIT_MODE_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    onClick={() => void handleReprocessImages(false)}
+                    disabled={Boolean(busyAction)}
+                    className="btn-secondary inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium"
+                  >
+                    <RefreshCw
+                      className={`w-3.5 h-3.5 ${busyAction === 'reimg' ? 'animate-spin' : ''}`}
+                    />
+                    重新修图
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleReprocessImages(true)}
+                    disabled={Boolean(busyAction)}
+                    className="btn-dark inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium"
+                    title="重新扫描本地源文件夹，把新加或替换的图片同步进来"
+                  >
+                    <FolderSync
+                      className={`w-3.5 h-3.5 ${busyAction === 'rescan' ? 'animate-spin' : ''}`}
+                    />
+                    同步文件夹新图
+                  </button>
                 </div>
-              )}
+              </div>
 
               <div>
                 <h4 className="text-xs font-semibold text-slate-800 mb-2">
-                  轮播主图（{draft.mainImages.length} 张 · 点击查看大图详情）
+                  轮播主图（{draft.mainImages.length} 张 · 第 1 张为首图，支持调序/删除，修改后请保存）
                 </h4>
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-                  {draft.mainImages.map((img) => (
-                    <button
+                  {draft.mainImages.map((img, idx) => (
+                    <div
                       key={img.id}
-                      type="button"
-                      onClick={() => setPreviewImage(img)}
-                      className="group text-left border border-slate-200 rounded-xl p-2 bg-white space-y-1.5 hover:border-slate-300 hover:shadow-xs transition-all"
+                      className="group border border-slate-200 rounded-xl p-2 bg-white space-y-1.5 hover:border-slate-300 transition-all"
                     >
-                      <div className="relative">
+                      <div
+                        onClick={() => {
+                          setPreviewShowOriginal(false);
+                          setPreviewImage(img);
+                        }}
+                        className="relative cursor-pointer"
+                      >
                         <img
                           src={fileUrl(img.processedPath || img.originalPath)}
                           alt={img.fileName}
                           className="w-full aspect-square object-contain bg-slate-50 rounded-lg border border-slate-100"
                         />
+                        {idx === 0 && (
+                          <span className="absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded bg-[#e02e24] text-white text-[11px] font-semibold">
+                            首图
+                          </span>
+                        )}
                         <span className="opacity-0 group-hover:opacity-100 transition-opacity absolute bottom-1.5 right-1.5 p-1 rounded-md bg-slate-900/75 text-white">
                           <ZoomIn className="w-3.5 h-3.5" />
                         </span>
                       </div>
+                      <div className="flex items-center justify-between gap-1 pt-0.5">
+                        <div className="flex items-center gap-0.5">
+                          <button
+                            type="button"
+                            disabled={idx === 0}
+                            onClick={() => moveMainImage(idx, -1)}
+                            className="p-1 rounded text-slate-500 hover:bg-slate-100 disabled:opacity-30"
+                            title="左移"
+                          >
+                            <ArrowLeft className="w-3 h-3" />
+                          </button>
+                          <button
+                            type="button"
+                            disabled={idx === draft.mainImages.length - 1}
+                            onClick={() => moveMainImage(idx, 1)}
+                            className="p-1 rounded text-slate-500 hover:bg-slate-100 disabled:opacity-30"
+                            title="右移"
+                          >
+                            <ArrowRight className="w-3 h-3" />
+                          </button>
+                          {idx > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => setMainImageCover(idx)}
+                              className="p-1 rounded text-amber-600 hover:bg-amber-50"
+                              title="设为首图"
+                            >
+                              <Star className="w-3 h-3" />
+                            </button>
+                          )}
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => removeImage('main', img.id)}
+                          className="p-1 rounded text-slate-400 hover:text-rose-600 hover:bg-rose-50"
+                          title="从本商品移除此图（不删原文件）"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                        </button>
+                      </div>
                       <div className="text-xs font-medium truncate text-slate-800">
                         {img.fileName}
                       </div>
-                      <div className="text-[11px] text-slate-500 leading-snug">
+                      <div className="text-[11px] text-slate-500 leading-snug line-clamp-2">
                         {img.complianceNote || '未检查'}
                       </div>
-                    </button>
+                    </div>
                   ))}
                 </div>
               </div>
 
               <div>
                 <h4 className="text-xs font-semibold text-slate-800 mb-2">
-                  详情图（{draft.detailImages.length} 张 · 点击查看大图详情）
+                  详情图（{draft.detailImages.length} 张 · 点击查看大图）
                 </h4>
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
                   {draft.detailImages.map((img) => (
-                    <button
+                    <div
                       key={img.id}
-                      type="button"
-                      onClick={() => setPreviewImage(img)}
-                      className="group text-left border border-slate-200 rounded-xl p-2 bg-white space-y-1.5 hover:border-slate-300 hover:shadow-xs transition-all"
+                      className="group border border-slate-200 rounded-xl p-2 bg-white space-y-1.5 hover:border-slate-300 transition-all"
                     >
-                      <div className="relative">
+                      <div
+                        onClick={() => {
+                          setPreviewShowOriginal(false);
+                          setPreviewImage(img);
+                        }}
+                        className="relative cursor-pointer"
+                      >
                         <img
                           src={fileUrl(img.processedPath || img.originalPath)}
                           alt={img.fileName}
@@ -955,13 +1428,23 @@ export function ProductDetailDrawer({
                           <ZoomIn className="w-3.5 h-3.5" />
                         </span>
                       </div>
-                      <div className="text-xs font-medium truncate text-slate-800">
-                        {img.fileName}
+                      <div className="flex items-center justify-between gap-1">
+                        <div className="text-xs font-medium truncate text-slate-800">
+                          {img.fileName}
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => removeImage('detail', img.id)}
+                          className="p-1 rounded text-slate-400 hover:text-rose-600 hover:bg-rose-50 shrink-0"
+                          title="移除此详情图"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                        </button>
                       </div>
-                      <div className="text-[11px] text-slate-500 leading-snug">
+                      <div className="text-[11px] text-slate-500 leading-snug line-clamp-2">
                         {img.complianceNote || '未检查'}
                       </div>
-                    </button>
+                    </div>
                   ))}
                 </div>
               </div>
@@ -969,18 +1452,149 @@ export function ProductDetailDrawer({
           )}
 
           {activeTab === 'attrs' && (
-            <div className="space-y-4">
+            <div className="space-y-5">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 mb-1">
+                    款号（styleCode）
+                  </label>
+                  <input
+                    type="text"
+                    value={draft.styleCode}
+                    onChange={(e) =>
+                      setDraft({ ...draft, styleCode: e.target.value })
+                    }
+                    className="input-base w-full px-3 py-2 text-xs font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 mb-1">
+                    款式短名称（name）
+                  </label>
+                  <input
+                    type="text"
+                    value={draft.name}
+                    onChange={(e) => setDraft({ ...draft, name: e.target.value })}
+                    className="input-base w-full px-3 py-2 text-xs"
+                  />
+                </div>
+              </div>
+
               <div>
                 <label className="block text-xs font-semibold text-slate-600 mb-1">
                   本地素材源文件夹路径
                 </label>
-                <input
-                  type="text"
-                  readOnly
-                  value={draft.sourceDir}
-                  className="w-full px-3 py-2 rounded-xl border border-slate-200 bg-slate-50 text-xs font-mono text-slate-600"
-                />
+                <div className="flex gap-2">
+                  <input
+                    type="text"
+                    readOnly
+                    value={draft.sourceDir}
+                    className="flex-1 px-3 py-2 rounded-xl border border-slate-200 bg-slate-50 text-xs font-mono text-slate-600"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void navigator.clipboard?.writeText(draft.sourceDir);
+                      toast.info('已复制源文件夹路径');
+                    }}
+                    className="btn-secondary inline-flex items-center gap-1 px-3 py-2 rounded-xl text-xs font-medium shrink-0"
+                  >
+                    <Copy className="w-3.5 h-3.5" />
+                    复制
+                  </button>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      try {
+                        await api.openFolder(draft.sourceDir);
+                      } catch (err) {
+                        toast.error(err instanceof Error ? err.message : String(err));
+                      }
+                    }}
+                    className="btn-secondary inline-flex items-center gap-1 px-3 py-2 rounded-xl text-xs font-medium shrink-0"
+                  >
+                    <FolderOpen className="w-3.5 h-3.5" />
+                    打开目录
+                  </button>
+                </div>
               </div>
+
+              <div>
+                <div className="flex items-center justify-between mb-2">
+                  <label className="text-xs font-semibold text-slate-700">
+                    本款类目属性覆写（会覆盖模板中的同名属性）
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setAttrRows((prev) => [
+                        ...prev,
+                        { id: `ov-${Date.now()}`, key: '', value: '' },
+                      ])
+                    }
+                    className="inline-flex items-center gap-1 text-xs font-medium text-sky-700 hover:underline"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    添加覆写属性
+                  </button>
+                </div>
+                {attrRows.length === 0 ? (
+                  <div className="card-inset px-3.5 py-3 text-xs text-slate-500">
+                    当前完全沿用模板预设属性
+                    {activeTpl
+                      ? `（${Object.entries(activeTpl.attributes)
+                          .slice(0, 4)
+                          .map(([k, v]) => `${k}: ${v}`)
+                          .join(' · ')}）`
+                      : ''}
+                  </div>
+                ) : (
+                  <div className="space-y-2">
+                    {attrRows.map((row) => (
+                      <div key={row.id} className="flex items-center gap-2">
+                        <input
+                          type="text"
+                          placeholder="属性名，如 材质"
+                          value={row.key}
+                          onChange={(e) =>
+                            setAttrRows((prev) =>
+                              prev.map((r) =>
+                                r.id === row.id ? { ...r, key: e.target.value } : r,
+                              ),
+                            )
+                          }
+                          className="input-base px-3 py-1.5 text-xs w-44 bg-slate-50 font-medium"
+                        />
+                        <input
+                          type="text"
+                          placeholder="属性值，如 亚克力硬壳"
+                          value={row.value}
+                          onChange={(e) =>
+                            setAttrRows((prev) =>
+                              prev.map((r) =>
+                                r.id === row.id
+                                  ? { ...r, value: e.target.value }
+                                  : r,
+                              ),
+                            )
+                          }
+                          className="input-base px-3 py-1.5 text-xs flex-1"
+                        />
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setAttrRows((prev) => prev.filter((r) => r.id !== row.id))
+                          }
+                          className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
               <div>
                 <label className="block text-xs font-semibold text-slate-600 mb-1">
                   运营备注
@@ -989,7 +1603,7 @@ export function ProductDetailDrawer({
                   rows={4}
                   value={draft.notes}
                   onChange={(e) => setDraft({ ...draft, notes: e.target.value })}
-                  className="w-full px-3 py-2 rounded-xl border border-slate-300 text-sm focus:outline-none focus:ring-2 focus:ring-slate-900/15"
+                  className="input-base w-full px-3 py-2 text-sm"
                 />
               </div>
             </div>
@@ -997,7 +1611,7 @@ export function ProductDetailDrawer({
         </div>
       </div>
 
-      {/* Image Detail Lightbox */}
+      {/* Image Detail Lightbox with Original/Processed toggle */}
       {previewImage && (
         <div
           onClick={(e) => {
@@ -1022,18 +1636,49 @@ export function ProductDetailDrawer({
                     ` → 合规图：${previewImage.processedWidth}×${previewImage.processedHeight} (${Math.round((previewImage.processedSizeBytes || 0) / 1024)}KB)`}
                 </div>
               </div>
-              <button
-                type="button"
-                onClick={() => setPreviewImage(null)}
-                className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-100 hover:text-slate-900"
-              >
-                <X className="w-5 h-5" />
-              </button>
+              <div className="flex items-center gap-2 shrink-0">
+                {previewImage.processedPath &&
+                  previewImage.processedPath !== previewImage.originalPath && (
+                    <div className="inline-flex rounded-lg border border-slate-200 p-0.5 bg-slate-100 text-xs">
+                      <button
+                        type="button"
+                        onClick={() => setPreviewShowOriginal(false)}
+                        className={`px-2.5 py-1 rounded-md font-medium ${
+                          !previewShowOriginal
+                            ? 'bg-white text-slate-900 shadow-2xs'
+                            : 'text-slate-600'
+                        }`}
+                      >
+                        合规图
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setPreviewShowOriginal(true)}
+                        className={`px-2.5 py-1 rounded-md font-medium ${
+                          previewShowOriginal
+                            ? 'bg-white text-slate-900 shadow-2xs'
+                            : 'text-slate-600'
+                        }`}
+                      >
+                        原图
+                      </button>
+                    </div>
+                  )}
+                <button
+                  type="button"
+                  onClick={() => setPreviewImage(null)}
+                  className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-100 hover:text-slate-900"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
             </div>
-            <div className="max-h-[70vh] overflow-auto bg-slate-50 rounded-xl border border-slate-200 p-3 flex justify-center">
+            <div className="max-h-[70vh] overflow-auto bg-slate-100/80 rounded-xl border border-slate-200 p-3 flex justify-center">
               <img
                 src={fileUrl(
-                  previewImage.processedPath || previewImage.originalPath,
+                  previewShowOriginal
+                    ? previewImage.originalPath
+                    : previewImage.processedPath || previewImage.originalPath,
                 )}
                 alt={previewImage.fileName}
                 className="max-h-[65vh] object-contain rounded-lg"

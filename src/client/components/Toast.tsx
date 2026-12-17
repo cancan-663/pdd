@@ -2,7 +2,9 @@ import {
   createContext,
   useCallback,
   useContext,
+  useEffect,
   useMemo,
+  useRef,
   useState,
   type ReactNode,
 } from 'react';
@@ -28,6 +30,7 @@ export interface ToastOptions {
 interface ToastItem extends ToastOptions {
   id: string;
   type: ToastType;
+  durationMs: number;
 }
 
 interface ToastContextValue {
@@ -48,21 +51,14 @@ export function ToastProvider({ children }: { children: ReactNode }) {
     setItems((prev) => prev.filter((item) => item.id !== id));
   }, []);
 
-  const show = useCallback(
-    (opts: ToastOptions) => {
-      const id = `toast-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-      const type: ToastType = opts.type || 'info';
-      const duration = opts.durationMs ?? (type === 'error' ? 5000 : 3200);
-      setItems((prev) => [...prev.slice(-3), { ...opts, id, type }]);
-      if (duration > 0) {
-        window.setTimeout(() => {
-          dismiss(id);
-        }, duration);
-      }
-      return id;
-    },
-    [dismiss],
-  );
+  const show = useCallback((opts: ToastOptions) => {
+    const id = `toast-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    const type: ToastType = opts.type || 'info';
+    const durationMs =
+      opts.durationMs ?? (opts.actionLabel ? 6500 : type === 'error' ? 5200 : 3200);
+    setItems((prev) => [...prev.slice(-3), { ...opts, id, type, durationMs }]);
+    return id;
+  }, []);
 
   const value = useMemo<ToastContextValue>(
     () => ({
@@ -98,31 +94,50 @@ function ToastCard({
   item: ToastItem;
   onDismiss: () => void;
 }) {
+  const [paused, setPaused] = useState(false);
+  const remainingRef = useRef(item.durationMs);
+  const startedAtRef = useRef<number>(Date.now());
+
+  useEffect(() => {
+    if (item.durationMs <= 0 || paused) return;
+    startedAtRef.current = Date.now();
+    const timer = window.setTimeout(() => {
+      onDismiss();
+    }, remainingRef.current);
+    return () => {
+      window.clearTimeout(timer);
+      remainingRef.current = Math.max(
+        400,
+        remainingRef.current - (Date.now() - startedAtRef.current),
+      );
+    };
+  }, [item.durationMs, paused, onDismiss]);
+
   const styles: Record<
     ToastType,
     { icon: ReactNode; ring: string; bg: string; text: string }
   > = {
     success: {
       icon: <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />,
-      ring: 'ring-emerald-600/15',
+      ring: 'ring-emerald-600/20',
       bg: 'bg-white/95',
       text: 'text-slate-800',
     },
     error: {
       icon: <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />,
-      ring: 'ring-rose-600/20',
+      ring: 'ring-rose-600/25',
       bg: 'bg-white/95',
       text: 'text-slate-900',
     },
     warning: {
       icon: <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />,
-      ring: 'ring-amber-500/25',
+      ring: 'ring-amber-500/30',
       bg: 'bg-white/95',
       text: 'text-slate-800',
     },
     info: {
       icon: <Info className="w-4 h-4 text-sky-600 shrink-0 mt-0.5" />,
-      ring: 'ring-slate-900/10',
+      ring: 'ring-slate-900/12',
       bg: 'bg-white/95',
       text: 'text-slate-800',
     },
@@ -132,7 +147,9 @@ function ToastCard({
 
   return (
     <div
-      className={`pointer-events-auto animate-pop-in rounded-xl ${s.bg} backdrop-blur-md px-3.5 py-3 shadow-[0_8px_28px_-4px_rgba(15,23,42,0.14)] ring-1 ${s.ring} flex items-start gap-2.5`}
+      onMouseEnter={() => setPaused(true)}
+      onMouseLeave={() => setPaused(false)}
+      className={`pointer-events-auto animate-pop-in rounded-xl ${s.bg} backdrop-blur-md px-3.5 py-3 shadow-[0_10px_30px_-6px_rgba(15,23,42,0.16)] ring-1 ${s.ring} flex items-start gap-2.5`}
     >
       {s.icon}
       <div className="flex-1 min-w-0">
@@ -149,7 +166,7 @@ function ToastCard({
               await item.onAction?.();
               onDismiss();
             }}
-            className="mt-1.5 text-xs font-semibold text-[#e02e24] hover:underline"
+            className="mt-2 inline-flex items-center px-2.5 py-1 rounded-lg bg-slate-900 text-white text-xs font-medium hover:bg-slate-800 transition-colors"
           >
             {item.actionLabel}
           </button>

@@ -32,10 +32,20 @@ class BrowserManager {
   ): Promise<BrowserContext> {
     const existing = this.contexts.get(shop.id);
     if (existing) {
-      // 如果要求的无头/有头模式一致且上下文仍活跃，直接复用
-      const pages = existing.context.pages();
-      const alive = pages.length >= 0;
-      if (alive && existing.headless === options.headless) {
+      // 如果要求的无头/有头模式与浏览器通道一致且上下文仍活跃，直接复用
+      let alive = false;
+      try {
+        existing.context.pages();
+        const browser = existing.context.browser();
+        alive = browser ? browser.isConnected() : true;
+      } catch {
+        alive = false;
+      }
+      if (
+        alive &&
+        existing.headless === options.headless &&
+        existing.channel === shop.browserChannel
+      ) {
         return existing.context;
       }
       await this.closeContext(shop.id);

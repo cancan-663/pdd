@@ -61,6 +61,7 @@ export interface CaseTemplate {
 
 export type ImageRole = 'main' | 'sku' | 'detail';
 export type ImageComplianceStatus = 'unchecked' | 'ok' | 'auto_fixed' | 'error';
+export type ImageFitMode = 'white' | 'edge' | 'blur' | 'cover';
 
 export interface ImageAsset {
   id: string;
@@ -207,6 +208,8 @@ export interface ScanFolderPreviewItem {
   excelMatched: boolean;
   excelTitle?: string;
   excelBasePrice?: number;
+  excelTemplateName?: string;
+  excelShopName?: string;
   warnings: string[];
   alreadyImported: boolean;
 }

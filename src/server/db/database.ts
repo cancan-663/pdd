@@ -42,7 +42,7 @@ function initSchema(db: DatabaseSync): void {
       id TEXT PRIMARY KEY,
       name TEXT NOT NULL,
       profile_dir TEXT NOT NULL,
-      browser_channel TEXT NOT NULL DEFAULT 'msedge',
+      browser_channel TEXT NOT NULL DEFAULT 'chromium',
       login_status TEXT NOT NULL DEFAULT 'unknown',
       last_checked_at TEXT,
       default_shipping_template TEXT NOT NULL DEFAULT '全国包邮',
@@ -215,9 +215,9 @@ function seedDefaultsIfEmpty(db: DatabaseSync): void {
         流行元素: '彩绘/防摔/气囊',
         风格: '可爱/创意/ins风',
       }),
-      '适用{brand}{coreModels}{material}{style}{name}新款全包防摔手机壳保护套',
+      '适用{brand}{coreModels}{material}{name}防摔手机壳',
       '苹果',
-      'iPhone16/15ProMax/14/13',
+      '16/15/14ProMax',
       '液态硅胶',
       '高级感',
       '{styleCode}-{variantCode}-{modelCode}',
@@ -252,9 +252,9 @@ function seedDefaultsIfEmpty(db: DatabaseSync): void {
         流行元素: '散热/磁吸/镜头全包',
         风格: '商务/简约',
       }),
-      '适用{brand}{coreModels}{material}{style}{name}高端防摔手机保护壳',
+      '适用{brand}{coreModels}{material}{name}防摔手机壳',
       '华为',
-      'Mate70/60Pro/Pura70',
+      'Mate70/60/Pura70',
       '素皮',
       '商务轻奢',
       '{styleCode}-{variantCode}-{modelCode}',
@@ -352,7 +352,7 @@ export class Repository {
         id,
         input.name.trim(),
         profileDir,
-        input.browserChannel || 'msedge',
+        input.browserChannel || 'chromium',
         input.defaultShippingTemplate || '全国包邮模板',
         input.notes || '',
         now,
@@ -393,6 +393,9 @@ export class Repository {
   }
 
   deleteShop(id: string): boolean {
+    this.db
+      .prepare('UPDATE products SET target_shop_id = NULL WHERE target_shop_id = ?')
+      .run(id);
     const res = this.db.prepare('DELETE FROM shops WHERE id = ?').run(id);
     return res.changes > 0;
   }
@@ -527,9 +530,15 @@ export class Repository {
         tpl.materialLabel,
         tpl.styleLabel,
         tpl.skuCodePattern,
-        Number(tpl.baseGroupPrice) || 9.9,
-        Number(tpl.singlePriceMarkup) || 5,
-        Number(tpl.defaultStock) || 999,
+        Number.isFinite(Number(tpl.baseGroupPrice)) && Number(tpl.baseGroupPrice) > 0
+          ? Number(tpl.baseGroupPrice)
+          : 9.9,
+        Number.isFinite(Number(tpl.singlePriceMarkup))
+          ? Math.max(0, Number(tpl.singlePriceMarkup))
+          : 5,
+        Number.isFinite(Number(tpl.defaultStock))
+          ? Math.max(0, Math.floor(Number(tpl.defaultStock)))
+          : 999,
         tpl.shippingTemplate,
         tpl.deliveryPromise,
         JSON.stringify(tpl.servicePromises),
@@ -697,6 +706,15 @@ export class Repository {
       .prepare('SELECT * FROM queue_tasks ORDER BY created_at DESC LIMIT ?')
       .all(limit) as Record<string, unknown>[];
     return rows.map(this.mapTask);
+  }
+
+  deleteFinishedTasks(): number {
+    const res = this.db
+      .prepare(
+        "DELETE FROM queue_tasks WHERE status IN ('succeeded', 'failed', 'cancelled')",
+      )
+      .run();
+    return Number(res.changes || 0);
   }
 
   getTask(id: string): QueueTask | null {

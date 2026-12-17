@@ -99,12 +99,41 @@ export function evaluateVariantPriceDelta(
 }
 
 /**
- * 根据模板规则生成拼多多商品标题（自动限制至拼多多 60 字符 / 30 汉字以内常见规范）。
+ * 计算拼多多商品标题等效字符数（全角/汉字计 2，半角计 1）。
+ */
+export function calcPddTitleUnitsServer(title: string): number {
+  let units = 0;
+  for (const ch of title) {
+    units += ch.charCodeAt(0) > 127 ? 2 : 1;
+  }
+  return units;
+}
+
+/**
+ * 将标题智能截断至指定等效字符数以内（默认 60 等效字符 / 30 汉字）。
+ */
+export function truncatePddTitle(title: string, maxUnits = 60): string {
+  const cleaned = title.replace(/\s+/g, ' ').trim();
+  let units = 0;
+  let out = '';
+  for (const ch of cleaned) {
+    const cost = ch.charCodeAt(0) > 127 ? 2 : 1;
+    if (units + cost > maxUnits) break;
+    out += ch;
+    units += cost;
+  }
+  return out.trim();
+}
+
+/**
+ * 根据模板规则生成拼多多商品标题（默认保留完整文本以便前端预览超长提示；
+ * 若开启 autoTruncate 则自动截断至 60 等效字符以内）。
  */
 export function renderProductTitle(
   template: CaseTemplate,
   productName: string,
   styleCode: string,
+  options?: { autoTruncate?: boolean },
 ): string {
   const tokens: Record<string, string> = {
     '{brand}': template.brandLabel || '',
@@ -115,12 +144,13 @@ export function renderProductTitle(
     '{styleCode}': styleCode || '',
   };
 
-  let rendered = template.titleTemplate || '适用{brand}{coreModels}{material}{style}{name}防摔手机壳';
+  let rendered = template.titleTemplate || '适用{brand}{coreModels}{material}{name}防摔手机壳';
   for (const [key, val] of Object.entries(tokens)) {
     rendered = rendered.split(key).join(val);
   }
 
-  return rendered.replace(/\s+/g, ' ').trim();
+  const normalized = rendered.replace(/\s+/g, ' ').trim();
+  return options?.autoTruncate ? truncatePddTitle(normalized, 60) : normalized;
 }
 
 /**
@@ -156,6 +186,7 @@ export function buildSkuMatrix(params: {
   variants: ProductVariant[];
   baseGroupPriceOverride?: number | null;
   existingSkus?: ProductSku[];
+  resetVariantRules?: boolean;
 }): { variants: ProductVariant[]; skus: ProductSku[] } {
   const {
     styleCode,
@@ -164,6 +195,7 @@ export function buildSkuMatrix(params: {
     variants,
     baseGroupPriceOverride,
     existingSkus = [],
+    resetVariantRules = false,
   } = params;
 
   const modelMap = new Map(allModels.map((m) => [m.id, m]));
@@ -171,19 +203,32 @@ export function buildSkuMatrix(params: {
     existingSkus.map((s) => [`${s.variantId}::${s.modelId}`, s]),
   );
 
-  // 先刷新每个款式的编码和加价规则
+  // 先刷新每个款式的编码和加价规则，并对重复款式编码自动去重防 ERP 撞码
+  const usedVariantCodes = new Set<string>();
   const enrichedVariants: ProductVariant[] = variants.map((v) => {
     const evaluated = evaluateVariantPriceDelta(v.name, template.variantPriceRules);
-    const baseToken = v.code?.trim() || normalizeCodeToken(v.name);
-    const variantCode =
-      evaluated.codeSuffix && !baseToken.endsWith(evaluated.codeSuffix)
-        ? `${baseToken}${evaluated.codeSuffix}`
-        : baseToken;
+    const rawBase = resetVariantRules
+      ? normalizeCodeToken(v.name)
+      : v.code?.trim() || normalizeCodeToken(v.name);
+    let candidateCode =
+      evaluated.codeSuffix && !rawBase.endsWith(evaluated.codeSuffix)
+        ? `${rawBase}${evaluated.codeSuffix}`
+        : rawBase;
+    if (usedVariantCodes.has(candidateCode)) {
+      let seq = 2;
+      while (usedVariantCodes.has(`${candidateCode}${seq}`)) seq++;
+      candidateCode = `${candidateCode}${seq}`;
+    }
+    usedVariantCodes.add(candidateCode);
+
     return {
       ...v,
-      code: variantCode,
-      priceDelta:
-        v.priceDelta !== 0 ? v.priceDelta : evaluated.priceDelta,
+      code: candidateCode,
+      priceDelta: resetVariantRules
+        ? evaluated.priceDelta
+        : v.priceDelta !== 0
+          ? v.priceDelta
+          : evaluated.priceDelta,
     };
   });
 
@@ -209,7 +254,7 @@ export function buildSkuMatrix(params: {
   const skus: ProductSku[] = [];
 
   for (const variant of enrichedVariants) {
-    if (!variant.enabled) continue;
+    // 保留停用款式对应的 SKU（标记 enabled: false），避免日后重新启用款式时 SKU 消失
     for (const { model, modelDelta } of selectedModels) {
       const key = `${variant.id}::${model.id}`;
       const existing = existingMap.get(key);
@@ -235,7 +280,7 @@ export function buildSkuMatrix(params: {
         singlePrice: computedSingle,
         stock: existing ? existing.stock : template.defaultStock,
         imagePath: variant.imagePath,
-        enabled: existing ? existing.enabled : true,
+        enabled: variant.enabled ? (existing ? existing.enabled : true) : false,
       });
     }
   }
@@ -244,15 +289,22 @@ export function buildSkuMatrix(params: {
 }
 
 /**
- * 将模板应用到已有商品，返回更新后的关键字段（标题、基础属性、SKU 列表与状态判断）。
+ * 将模板应用到已有商品，返回更新后的关键字段（标题、SKU 列表与状态判断）。
  */
 export function applyTemplateToProduct(params: {
   product: ProductItem;
   template: CaseTemplate;
   allModels: DeviceModel[];
   preserveCustomTitle?: boolean;
+  resetVariantRules?: boolean;
 }): ProductItem {
-  const { product, template, allModels, preserveCustomTitle = false } = params;
+  const {
+    product,
+    template,
+    allModels,
+    preserveCustomTitle = false,
+    resetVariantRules = template.id !== product.templateId,
+  } = params;
 
   const { variants, skus } = buildSkuMatrix({
     styleCode: product.styleCode,
@@ -261,6 +313,7 @@ export function applyTemplateToProduct(params: {
     variants: product.variants,
     baseGroupPriceOverride: product.baseGroupPrice,
     existingSkus: product.skus,
+    resetVariantRules,
   });
 
   const nextTitle =

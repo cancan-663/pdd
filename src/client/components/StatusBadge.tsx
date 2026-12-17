@@ -1,6 +1,12 @@
 import type { ProductStatus, QueueTaskStatus, ShopLoginStatus } from '@shared/types';
 
-export function ProductStatusBadge({ status }: { status: ProductStatus }) {
+export function ProductStatusBadge({
+  status,
+  unverified = false,
+}: {
+  status: ProductStatus;
+  unverified?: boolean;
+}) {
   const map: Record<
     ProductStatus,
     { label: string; cls: string; dotCls: string; ping?: boolean }
@@ -31,11 +37,17 @@ export function ProductStatusBadge({ status }: { status: ProductStatus }) {
       cls: 'bg-amber-50 text-amber-800 border-amber-300/90',
       dotCls: 'bg-amber-500',
     },
-    draft_saved: {
-      label: '已入草稿箱',
-      cls: 'bg-emerald-50 text-emerald-700 border-emerald-200/80',
-      dotCls: 'bg-emerald-500',
-    },
+    draft_saved: unverified
+      ? {
+          label: '已存(待核实)',
+          cls: 'bg-amber-50 text-amber-800 border-amber-300/90',
+          dotCls: 'bg-amber-500',
+        }
+      : {
+          label: '已入草稿箱',
+          cls: 'bg-emerald-50 text-emerald-700 border-emerald-200/80',
+          dotCls: 'bg-emerald-500',
+        },
     failed: {
       label: '上架失败',
       cls: 'bg-rose-50 text-rose-700 border-rose-200/80',
@@ -82,7 +94,7 @@ export function TaskStatusBadge({ status }: { status: QueueTaskStatus }) {
       dotCls: 'bg-amber-500',
     },
     succeeded: {
-      label: '成功入库',
+      label: '已存草稿',
       cls: 'bg-emerald-50 text-emerald-700 border-emerald-200/80',
       dotCls: 'bg-emerald-500',
     },

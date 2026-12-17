@@ -1,9 +1,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
 import cors from 'cors';
+import * as XLSX from 'xlsx';
 import { getDb, Repository } from './db/database.js';
 import {
   CACHE_IMAGES_DIR,
@@ -20,10 +22,12 @@ import {
 } from './services/skuGenerator.js';
 import { processAllProductImages } from './services/imageProcessor.js';
 import {
+  generateExcelTemplateBuffer,
   generateSampleMaterials,
   importProductFolder,
   normalizeLocalPath,
   previewMaterialDirectory,
+  rescanProductFolder,
 } from './services/scanner.js';
 import {
   getDefaultSelectorConfig,
@@ -37,9 +41,30 @@ import {
 } from './automation/pddAdapter.js';
 import { QueueRunner } from './automation/queueRunner.js';
 import { createMockPddRouter } from './routes/mockPddPage.js';
-import type { ProductItem } from '../shared/types.js';
+import type {
+  CaseTemplate,
+  DeviceModel,
+  ImageFitMode,
+  ProductItem,
+} from '../shared/types.js';
 
-export function createApp() {
+function isPathInsideDir(targetPath: string, rootDir: string): boolean {
+  if (!rootDir) return false;
+  const resolvedTarget = path.resolve(targetPath).toLowerCase();
+  const resolvedRoot = path.resolve(rootDir).toLowerCase();
+  return (
+    resolvedTarget === resolvedRoot ||
+    resolvedTarget.startsWith(resolvedRoot + path.sep)
+  );
+}
+
+function applyPriceEnding(price: number, ending: number): number {
+  const base = Math.max(0, Math.floor(price));
+  const candidate = Math.round((base + ending) * 100) / 100;
+  return candidate > 0 ? candidate : ending;
+}
+
+export function createApp(serverPort = Number(process.env.PORT || 3456)) {
   ensureRuntimeDirs();
   const repo = new Repository(getDb());
   const queueRunner = new QueueRunner(repo);
@@ -55,7 +80,7 @@ export function createApp() {
     res.json({ ok: true, time: new Date().toISOString() });
   });
 
-  // 安全文件预览（仅允许常见图片格式）
+  // 安全文件预览（仅允许受信任目录内的常见图片格式）
   app.get('/api/files', (req, res) => {
     const filePath = String(req.query.path || '');
     if (!filePath || !fs.existsSync(filePath)) {
@@ -67,7 +92,67 @@ export function createApp() {
       res.status(403).json({ error: '仅允许预览图片文件' });
       return;
     }
+    const allowedRoots = [
+      DATA_DIR,
+      CACHE_IMAGES_DIR,
+      SCREENSHOTS_DIR,
+      SAMPLE_MATERIALS_DIR,
+      ...repo.listProducts().map((p) => p.sourceDir).filter(Boolean),
+    ];
+    if (!allowedRoots.some((root) => isPathInsideDir(filePath, root))) {
+      res.status(403).json({ error: '不允许访问工作目录以外的文件' });
+      return;
+    }
     res.sendFile(path.resolve(filePath));
+  });
+
+  // ==================== 系统桌面辅助 ====================
+  app.post('/api/system/pick-folder', (_req, res) => {
+    if (process.platform !== 'win32') {
+      res.status(501).json({ error: '当前系统暂不支持弹窗选目录，请直接粘贴路径' });
+      return;
+    }
+    const psScript = [
+      'Add-Type -AssemblyName System.Windows.Forms',
+      '[System.Windows.Forms.Application]::EnableVisualStyles()',
+      '$owner = New-Object System.Windows.Forms.Form',
+      '$owner.TopMost = $true',
+      '$dlg = New-Object System.Windows.Forms.FolderBrowserDialog',
+      '$dlg.Description = "选择手机壳素材根目录"',
+      '$dlg.ShowNewFolderButton = $false',
+      'if ($dlg.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $dlg.SelectedPath }',
+      '$owner.Dispose()',
+    ].join('; ');
+    execFile(
+      'powershell',
+      ['-NoProfile', '-STA', '-Command', psScript],
+      { encoding: 'utf8', timeout: 120000 },
+      (err, stdout) => {
+        if (err) {
+          res.status(500).json({ error: '打开文件夹选择窗口失败' });
+          return;
+        }
+        const selected = stdout.trim();
+        res.json({ path: selected || null });
+      },
+    );
+  });
+
+  app.post('/api/system/open-folder', (req, res) => {
+    const raw = normalizeLocalPath(String(req.body?.path || ''));
+    if (!raw || !fs.existsSync(raw)) {
+      res.status(404).json({ error: '文件夹不存在' });
+      return;
+    }
+    const target = fs.statSync(raw).isDirectory() ? raw : path.dirname(raw);
+    if (process.platform === 'win32') {
+      execFile('explorer.exe', [path.resolve(target)]);
+    } else if (process.platform === 'darwin') {
+      execFile('open', [path.resolve(target)]);
+    } else {
+      execFile('xdg-open', [path.resolve(target)]);
+    }
+    res.json({ ok: true });
   });
 
   // ==================== 店铺管理 ====================
@@ -147,6 +232,26 @@ export function createApp() {
         lastCheckedAt: new Date().toISOString(),
       });
       res.json({ shop: updated, ...result });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  });
+
+  app.post('/api/shops/:id/open-url', async (req, res) => {
+    const shop = repo.getShop(req.params.id);
+    if (!shop) {
+      res.status(404).json({ error: '店铺不存在' });
+      return;
+    }
+    try {
+      const cfg = loadSelectorConfig();
+      const targetUrl = String(req.body?.url || cfg.goodsListUrl || cfg.publishUrl);
+      await browserManager.withShopLock(shop.id, () =>
+        browserManager.bringShopToFront(shop, targetUrl),
+      );
+      res.json({ ok: true, url: targetUrl });
     } catch (err) {
       res.status(500).json({
         error: err instanceof Error ? err.message : String(err),
@@ -242,13 +347,35 @@ export function createApp() {
     }
   });
 
+  app.get('/api/import/excel-template', (_req, res) => {
+    const buf = generateExcelTemplateBuffer();
+    res.setHeader(
+      'Content-Type',
+      'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    );
+    res.setHeader(
+      'Content-Disposition',
+      'attachment; filename="pdd-case-import-template.xlsx"',
+    );
+    res.send(buf);
+  });
+
   app.post('/api/import/commit', async (req, res) => {
     try {
-      const { folderPaths, rootDir, templateId, targetShopId } = req.body as {
+      const {
+        folderPaths,
+        rootDir,
+        templateId,
+        targetShopId,
+        duplicateMode = 'copy',
+        fitMode = 'white',
+      } = req.body as {
         folderPaths: string[];
         rootDir?: string;
         templateId: string;
         targetShopId: string | null;
+        duplicateMode?: 'skip' | 'overwrite' | 'copy';
+        fitMode?: ImageFitMode;
       };
       const cleanRootDir = rootDir ? normalizeLocalPath(rootDir) : undefined;
 
@@ -258,21 +385,38 @@ export function createApp() {
         return;
       }
       const allModels = repo.listDeviceModels();
+      const allTemplates = repo.listTemplates();
+      const allShops = repo.listShops();
+      const existingByDir = new Map(
+        repo
+          .listProducts()
+          .map((p) => [path.resolve(p.sourceDir).toLowerCase(), p]),
+      );
       const imported: ProductItem[] = [];
+      let skippedCount = 0;
 
       for (const folderPath of folderPaths || []) {
+        const existing = existingByDir.get(path.resolve(folderPath).toLowerCase());
+        if (existing && duplicateMode === 'skip') {
+          skippedCount++;
+          continue;
+        }
         const product = await importProductFolder({
           folderPath,
           rootDir: cleanRootDir,
           template,
+          allTemplates,
+          allShops,
           allModels,
           targetShopId,
+          existingProduct: existing && duplicateMode === 'overwrite' ? existing : null,
+          fitMode,
         });
         repo.saveProduct(product);
         imported.push(product);
       }
 
-      res.json({ imported });
+      res.json({ imported, skippedCount });
     } catch (err) {
       res.status(500).json({
         error: err instanceof Error ? err.message : String(err),
@@ -328,11 +472,13 @@ export function createApp() {
       res.status(404).json({ error: '商品不存在' });
       return;
     }
-    const { templateId, preserveCustomTitle, baseGroupPrice } = req.body as {
-      templateId: string;
-      preserveCustomTitle?: boolean;
-      baseGroupPrice?: number | null;
-    };
+    const { templateId, preserveCustomTitle, baseGroupPrice, resetVariantRules } =
+      req.body as {
+        templateId: string;
+        preserveCustomTitle?: boolean;
+        baseGroupPrice?: number | null;
+        resetVariantRules?: boolean;
+      };
     const template = repo.getTemplate(templateId);
     if (!template) {
       res.status(400).json({ error: '模板不存在' });
@@ -347,6 +493,7 @@ export function createApp() {
       template,
       allModels: repo.listDeviceModels(),
       preserveCustomTitle,
+      resetVariantRules,
     });
     res.json(repo.saveProduct(nextProduct));
   });
@@ -356,6 +503,29 @@ export function createApp() {
     if (!existing) {
       res.status(404).json({ error: '商品不存在' });
       return;
+    }
+    const fitMode = (req.body?.fitMode as ImageFitMode) || 'white';
+    const rescanFolder = Boolean(req.body?.rescanFolder);
+    const template = existing.templateId
+      ? repo.getTemplate(existing.templateId)
+      : null;
+
+    if (rescanFolder) {
+      try {
+        const rescanned = await rescanProductFolder({
+          product: existing,
+          template,
+          allModels: repo.listDeviceModels(),
+          fitMode,
+        });
+        res.json(repo.saveProduct(rescanned));
+        return;
+      } catch (err) {
+        res.status(400).json({
+          error: err instanceof Error ? err.message : String(err),
+        });
+        return;
+      }
     }
 
     const skuAssets = existing.variants
@@ -385,6 +555,7 @@ export function createApp() {
       mainImages: existing.mainImages,
       detailImages: existing.detailImages,
       skuImages: skuAssets.map((s) => s.asset),
+      fitMode,
     });
 
     const skuMap = new Map(processed.skuImages.map((img) => [img.id, img]));
@@ -395,9 +566,6 @@ export function createApp() {
         : v;
     });
 
-    const template = existing.templateId
-      ? repo.getTemplate(existing.templateId)
-      : null;
     const rebuiltSkus = template
       ? buildSkuMatrix({
           styleCode: existing.styleCode,
@@ -433,6 +601,10 @@ export function createApp() {
       return;
     }
     const title = renderProductTitle(tpl, existing.name, existing.styleCode);
+    if (req.body?.previewOnly) {
+      res.json({ ...existing, title });
+      return;
+    }
     res.json(
       repo.saveProduct({
         ...existing,
@@ -440,6 +612,132 @@ export function createApp() {
         updatedAt: new Date().toISOString(),
       }),
     );
+  });
+
+  app.post('/api/products/:id/clone', (req, res) => {
+    const existing = repo.getProduct(req.params.id);
+    if (!existing) {
+      res.status(404).json({ error: '商品不存在' });
+      return;
+    }
+    const targetShopId =
+      req.body?.targetShopId !== undefined
+        ? (req.body.targetShopId as string | null)
+        : existing.targetShopId;
+    const newId = `prod-${crypto.randomUUID().slice(0, 8)}`;
+    const oldCacheDir = path.join(CACHE_IMAGES_DIR, existing.id);
+    const newCacheDir = path.join(CACHE_IMAGES_DIR, newId);
+    if (fs.existsSync(oldCacheDir)) {
+      fs.cpSync(oldCacheDir, newCacheDir, { recursive: true });
+    }
+    const remapPath = (p: string | null) =>
+      p && isPathInsideDir(p, oldCacheDir)
+        ? path.join(newCacheDir, path.relative(oldCacheDir, p))
+        : p;
+    const now = new Date().toISOString();
+    const cloned: ProductItem = {
+      ...structuredClone(existing),
+      id: newId,
+      styleCode: `${existing.styleCode}-COPY`,
+      targetShopId,
+      status:
+        existing.mainImages.length > 0 && existing.skus.some((s) => s.enabled)
+          ? 'ready'
+          : 'draft_pending',
+      mainImages: existing.mainImages.map((img) => ({
+        ...img,
+        id: crypto.randomUUID(),
+        processedPath: remapPath(img.processedPath),
+      })),
+      detailImages: existing.detailImages.map((img) => ({
+        ...img,
+        id: crypto.randomUUID(),
+        processedPath: remapPath(img.processedPath),
+      })),
+      variants: existing.variants.map((v) => ({
+        ...v,
+        imagePath: remapPath(v.imagePath),
+      })),
+      skus: existing.skus.map((s) => ({
+        ...s,
+        id: crypto.randomUUID(),
+        imagePath: remapPath(s.imagePath),
+      })),
+      lastTaskId: null,
+      lastError: null,
+      pddDraftUrl: null,
+      createdAt: now,
+      updatedAt: now,
+    };
+    res.status(201).json(repo.saveProduct(cloned));
+  });
+
+  app.post('/api/products/batch-update', (req, res) => {
+    const {
+      ids = [],
+      targetShopId,
+      templateId,
+      preserveCustomTitle = false,
+      priceDelta,
+      priceEnding,
+    } = req.body as {
+      ids: string[];
+      targetShopId?: string | null;
+      templateId?: string;
+      preserveCustomTitle?: boolean;
+      priceDelta?: number;
+      priceEnding?: number;
+    };
+    const allModels = repo.listDeviceModels();
+    const tpl = templateId ? repo.getTemplate(templateId) : null;
+    if (templateId && !tpl) {
+      res.status(400).json({ error: '模板不存在' });
+      return;
+    }
+    let updatedCount = 0;
+    const now = new Date().toISOString();
+    for (const id of ids) {
+      let item = repo.getProduct(id);
+      if (!item) continue;
+      if (targetShopId !== undefined) {
+        item = { ...item, targetShopId };
+      }
+      if (tpl) {
+        item = applyTemplateToProduct({
+          product: item,
+          template: tpl,
+          allModels,
+          preserveCustomTitle,
+        });
+      }
+      if (
+        (priceDelta !== undefined && Number.isFinite(priceDelta)) ||
+        (priceEnding !== undefined && Number.isFinite(priceEnding))
+      ) {
+        item = {
+          ...item,
+          skus: item.skus.map((s) => {
+            if (!s.enabled) return s;
+            const diff = Math.max(0, s.singlePrice - s.groupPrice);
+            let nextGroup = s.groupPrice;
+            if (priceDelta !== undefined && Number.isFinite(priceDelta)) {
+              nextGroup = Math.max(0.01, Math.round((nextGroup + priceDelta) * 100) / 100);
+            }
+            if (priceEnding !== undefined && Number.isFinite(priceEnding)) {
+              nextGroup = applyPriceEnding(nextGroup, priceEnding);
+            }
+            return {
+              ...s,
+              groupPrice: nextGroup,
+              singlePrice: Math.round((nextGroup + diff) * 100) / 100,
+            };
+          }),
+        };
+      }
+      repo.saveProduct({ ...item, updatedAt: now });
+      updatedCount++;
+    }
+    res.json({ updatedCount });
   });
 
   app.post('/api/products/batch-delete', (req, res) => {
@@ -533,6 +831,104 @@ export function createApp() {
     res.json(task);
   });
 
+  app.post('/api/queue/retry-failed', (_req, res) => {
+    const tasks = queueRunner.retryAllFailedTasks();
+    res.json({ tasks });
+  });
+
+  app.post('/api/queue/clear-finished', (_req, res) => {
+    const clearedCount = queueRunner.clearFinishedTasks();
+    res.json({ clearedCount });
+  });
+
+  // ==================== 导出与配置备份 ====================
+  app.get('/api/export/products-xlsx', (_req, res) => {
+    const products = repo.listProducts();
+    const shopMap = new Map(repo.listShops().map((s) => [s.id, s.name]));
+    const summaryRows = products.map((p) => {
+      const active = p.skus.filter((s) => s.enabled);
+      const prices = active.map((s) => s.groupPrice);
+      return {
+        款号: p.styleCode,
+        款式名: p.name,
+        商品标题: p.title,
+        状态: p.status,
+        目标店铺: p.targetShopId ? shopMap.get(p.targetShopId) || '' : '',
+        启用款式数: p.variants.filter((v) => v.enabled).length,
+        启用SKU数: active.length,
+        最低拼单价: prices.length ? Math.min(...prices) : '',
+        最高拼单价: prices.length ? Math.max(...prices) : '',
+        备注: p.notes,
+        草稿链接: p.pddDraftUrl || '',
+        源目录: p.sourceDir,
+      };
+    });
+    const skuRows: Record<string, unknown>[] = [];
+    for (const p of products) {
+      for (const s of p.skus) {
+        skuRows.push({
+          款号: p.styleCode,
+          款式名: p.name,
+          款式颜色: s.variantName,
+          适用机型: s.modelName,
+          商家编码: s.skuCode,
+          拼单价: s.groupPrice,
+          单买价: s.singlePrice,
+          库存: s.stock,
+          是否启用: s.enabled ? '是' : '否',
+        });
+      }
+    }
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(summaryRows), '商品汇总');
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(skuRows), 'SKU报价明细');
+    const buf = XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' }) as Buffer;
+    res.setHeader(
+      'Content-Type',
+      'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    );
+    res.setHeader(
+      'Content-Disposition',
+      'attachment; filename="pdd-products-export.xlsx"',
+    );
+    res.send(buf);
+  });
+
+  app.get('/api/backup/config', (_req, res) => {
+    res.json({
+      exportedAt: new Date().toISOString(),
+      version: '1.0',
+      templates: repo.listTemplates(),
+      models: repo.listDeviceModels(),
+    });
+  });
+
+  app.post('/api/backup/config', (req, res) => {
+    const body = req.body as {
+      templates?: CaseTemplate[];
+      models?: DeviceModel[];
+    };
+    let modelCount = 0;
+    let templateCount = 0;
+    if (Array.isArray(body?.models)) {
+      for (const m of body.models) {
+        if (m && m.name && m.code) {
+          repo.upsertDeviceModel(m);
+          modelCount++;
+        }
+      }
+    }
+    if (Array.isArray(body?.templates)) {
+      for (const t of body.templates) {
+        if (t && t.name) {
+          repo.saveTemplate(t);
+          templateCount++;
+        }
+      }
+    }
+    res.json({ modelCount, templateCount });
+  });
+
   // ==================== 选择器校准配置 ====================
   app.get('/api/selectors', (_req, res) => {
     res.json(loadSelectorConfig());
@@ -550,7 +946,7 @@ export function createApp() {
 
   app.post('/api/selectors/mode', (req, res) => {
     const mode = req.body?.mode as 'pdd' | 'mock';
-    const port = Number(req.body?.port || 3456);
+    const port = Number(req.body?.port || serverPort);
     const current = loadSelectorConfig();
     const next =
       mode === 'mock'
@@ -593,9 +989,27 @@ const isEntry =
 
 if (isEntry) {
   const port = Number(process.env.PORT || 3456);
-  const { app } = createApp();
-  app.listen(port, () => {
-    console.log(`[PDD-Lister] 后端服务已启动: http://localhost:${port}`);
+  const host = process.env.HOST || '127.0.0.1';
+  const { app } = createApp(port);
+  const server = app.listen(port, host, () => {
+    console.log(`[PDD-Lister] 后端服务已启动: http://127.0.0.1:${port} (也可访问 http://localhost:${port})`);
     console.log(`[PDD-Lister] 数据目录: ${DATA_DIR} (截图: ${SCREENSHOTS_DIR})`);
   });
+
+  server.on('error', (err: NodeJS.ErrnoException) => {
+    if (err.code === 'EADDRINUSE') {
+      console.error(`[PDD-Lister] 端口 ${port} 已被占用，看板服务可能已在运行。`);
+      console.error(`[PDD-Lister] 请直接打开浏览器访问: http://127.0.0.1:${port}`);
+      process.exit(1);
+    }
+    console.error('[PDD-Lister] 启动服务失败:', err.message);
+    process.exit(1);
+  });
+
+  const shutdown = async () => {
+    await browserManager.closeAll();
+    process.exit(0);
+  };
+  process.on('SIGINT', () => void shutdown());
+  process.on('SIGTERM', () => void shutdown());
 }

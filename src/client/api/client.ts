@@ -1,6 +1,7 @@
 import type {
   CaseTemplate,
   DeviceModel,
+  ImageFitMode,
   PddSelectorConfig,
   ProductItem,
   QueueEngineState,
@@ -76,6 +77,20 @@ const realApi = {
       `/api/shops/${id}/check-login`,
       { method: 'POST' },
     ),
+  openShopUrl: (id: string, url?: string) =>
+    request<{ ok: boolean; url: string }>(`/api/shops/${id}/open-url`, {
+      method: 'POST',
+      body: JSON.stringify({ url }),
+    }),
+  pickFolder: () =>
+    request<{ path: string | null }>('/api/system/pick-folder', {
+      method: 'POST',
+    }),
+  openFolder: (folderPath: string) =>
+    request<{ ok: boolean }>('/api/system/open-folder', {
+      method: 'POST',
+      body: JSON.stringify({ path: folderPath }),
+    }),
   probeShopDom: (id: string, url?: string) =>
     request<{
       url: string;
@@ -136,11 +151,16 @@ const realApi = {
     rootDir?: string;
     templateId: string;
     targetShopId: string | null;
+    duplicateMode?: 'skip' | 'overwrite' | 'copy';
+    fitMode?: ImageFitMode;
   }) =>
-    request<{ imported: ProductItem[] }>('/api/import/commit', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
+    request<{ imported: ProductItem[]; skippedCount?: number }>(
+      '/api/import/commit',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    ),
 
   // Products
   listProducts: () => request<ProductItem[]>('/api/products'),
@@ -155,19 +175,44 @@ const realApi = {
       templateId: string;
       preserveCustomTitle?: boolean;
       baseGroupPrice?: number | null;
+      resetVariantRules?: boolean;
     },
   ) =>
     request<ProductItem>(`/api/products/${id}/apply-template`, {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
-  reprocessImages: (id: string) =>
+  reprocessImages: (
+    id: string,
+    options?: { fitMode?: ImageFitMode; rescanFolder?: boolean },
+  ) =>
     request<ProductItem>(`/api/products/${id}/reprocess-images`, {
       method: 'POST',
+      body: JSON.stringify(options || {}),
     }),
-  rebuildTitle: (id: string) =>
+  rebuildTitle: (id: string, options?: { previewOnly?: boolean }) =>
     request<ProductItem>(`/api/products/${id}/rebuild-title`, {
       method: 'POST',
+      body: JSON.stringify(options || {}),
+    }),
+  cloneProduct: (id: string, targetShopId?: string | null) =>
+    request<ProductItem>(`/api/products/${id}/clone`, {
+      method: 'POST',
+      body: JSON.stringify(
+        targetShopId !== undefined ? { targetShopId } : {},
+      ),
+    }),
+  batchUpdateProducts: (payload: {
+    ids: string[];
+    targetShopId?: string | null;
+    templateId?: string;
+    preserveCustomTitle?: boolean;
+    priceDelta?: number;
+    priceEnding?: number;
+  }) =>
+    request<{ updatedCount: number }>('/api/products/batch-update', {
+      method: 'POST',
+      body: JSON.stringify(payload),
     }),
   deleteProduct: (id: string) =>
     request<{ deleted: boolean }>(`/api/products/${id}`, { method: 'DELETE' }),
@@ -211,6 +256,33 @@ const realApi = {
   cancelTask: (taskId: string) =>
     request<QueueTask>(`/api/queue/tasks/${taskId}/cancel`, { method: 'POST' }),
 
+  retryAllFailedTasks: () =>
+    request<{ tasks: QueueTask[] }>('/api/queue/retry-failed', {
+      method: 'POST',
+    }),
+  clearFinishedTasks: () =>
+    request<{ clearedCount: number }>('/api/queue/clear-finished', {
+      method: 'POST',
+    }),
+  exportConfigBackup: () =>
+    request<{
+      exportedAt: string;
+      version: string;
+      templates: CaseTemplate[];
+      models: DeviceModel[];
+    }>('/api/backup/config'),
+  importConfigBackup: (payload: {
+    templates?: CaseTemplate[];
+    models?: DeviceModel[];
+  }) =>
+    request<{ modelCount: number; templateCount: number }>(
+      '/api/backup/config',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    ),
+
   // Selectors
   getSelectors: () => request<PddSelectorConfig>('/api/selectors'),
   saveSelectors: (cfg: PddSelectorConfig) =>
@@ -220,10 +292,10 @@ const realApi = {
     }),
   resetSelectors: () =>
     request<PddSelectorConfig>('/api/selectors/reset', { method: 'POST' }),
-  switchTargetMode: (mode: 'pdd' | 'mock', port = 3456) =>
+  switchTargetMode: (mode: 'pdd' | 'mock', port?: number) =>
     request<PddSelectorConfig>('/api/selectors/mode', {
       method: 'POST',
-      body: JSON.stringify({ mode, port }),
+      body: JSON.stringify(port ? { mode, port } : { mode }),
     }),
 };
 

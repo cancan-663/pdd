@@ -32,8 +32,9 @@ export class QueueRunner {
   }
 
   private recoverStaleTasks(): void {
-    const tasks = this.repo.listTasks(100);
+    const tasks = this.repo.listTasks(200);
     const now = new Date().toISOString();
+    const shopsWithLeftoverQueued = new Set<string>();
     for (const t of tasks) {
       if (t.status === 'running') {
         t.status = 'failed';
@@ -55,7 +56,16 @@ export class QueueRunner {
             updatedAt: now,
           });
         }
+      } else if (t.status === 'queued' || t.status === 'paused_auth') {
+        shopsWithLeftoverQueued.add(t.shopId);
+        if (t.status === 'queued') {
+          t.currentStep = '服务重启后已暂挂，点击恢复队列继续执行';
+          this.repo.saveTask(t);
+        }
       }
+    }
+    for (const shopId of shopsWithLeftoverQueued) {
+      this.pausedShopIds.add(shopId);
     }
   }
 
@@ -107,7 +117,7 @@ export class QueueRunner {
           {
             timestamp: now,
             level: 'info',
-            message: `任务创建：目标店铺「${shop.name}」，模式：${headless ? '静默无头' : '有头可视'}`,
+            message: `任务创建：目标店铺「${shop.name}」，模式：${headless ? '后台静默' : '前台可视'}`,
           },
         ],
         startedAt: null,
@@ -181,6 +191,36 @@ export class QueueRunner {
       headless: oldTask.headless,
     });
     return created[0];
+  }
+
+  retryAllFailedTasks(): QueueTask[] {
+    const failed = this.repo
+      .listTasks(200)
+      .filter((t) => t.status === 'failed');
+    const seenProducts = new Set<string>();
+    const created: QueueTask[] = [];
+    for (const t of failed) {
+      if (seenProducts.has(t.productId)) continue;
+      const product = this.repo.getProduct(t.productId);
+      if (!product || product.status === 'queued' || product.status === 'running') {
+        continue;
+      }
+      const shop = this.repo.getShop(t.shopId);
+      if (!shop) continue;
+      seenProducts.add(t.productId);
+      created.push(
+        ...this.enqueueProducts({
+          productIds: [t.productId],
+          shopId: t.shopId,
+          headless: t.headless,
+        }),
+      );
+    }
+    return created;
+  }
+
+  clearFinishedTasks(): number {
+    return this.repo.deleteFinishedTasks();
   }
 
   cancelTask(taskId: string): QueueTask | null {
@@ -314,16 +354,28 @@ export class QueueRunner {
       const finishTime = new Date().toISOString();
       task.status = 'succeeded';
       task.progress = 100;
-      task.currentStep = '已成功加入草稿箱';
+      task.currentStep = result.verified
+        ? '已成功加入草稿箱'
+        : '已点击保存（建议打开草稿箱核实）';
       task.screenshotPath = result.screenshotPath;
       task.finishedAt = finishTime;
-      appendLog('success', `加入草稿箱完成: ${result.draftUrl}`);
+      if (!result.verified) {
+        task.errorMessage = '未检测到保存成功提示，请打开草稿箱确认是否已保存';
+      }
+      appendLog(
+        result.verified ? 'success' : 'warn',
+        result.verified
+          ? `加入草稿箱完成: ${result.draftUrl}`
+          : `已点击保存但未确认成功提示: ${result.draftUrl}`,
+      );
       this.repo.saveTask(task);
 
       this.repo.saveProduct({
         ...product,
         status: 'draft_saved',
-        lastError: null,
+        lastError: result.verified
+          ? null
+          : '未检测到保存成功提示，请打开草稿箱核实',
         pddDraftUrl: result.draftUrl,
         updatedAt: finishTime,
       });

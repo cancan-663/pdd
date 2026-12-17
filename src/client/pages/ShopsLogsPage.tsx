@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   Store,
   Plus,
@@ -16,39 +16,58 @@ import {
   Copy,
   Pencil,
   Info,
+  ChevronDown,
+  ChevronRight,
+  Search,
+  Loader2,
+  Clock,
+  FolderOpen,
 } from 'lucide-react';
 import type {
   BrowserChannel,
   PddSelectorConfig,
   QueueEngineState,
   QueueTask,
+  QueueTaskStatus,
   Shop,
 } from '@shared/types';
 import { api, fileUrl } from '../api/client';
 import { ShopLoginBadge, TaskStatusBadge } from '../components/StatusBadge';
 import { useToast } from '../components/Toast';
 import { useConfirm } from '../components/ConfirmDialog';
-import { formatShortTime } from '../utils/format';
+import {
+  formatDuration,
+  formatSecondsRange,
+  formatShortTime,
+} from '../utils/format';
 
 interface Props {
   shops: Shop[];
   queueState: QueueEngineState | null;
   tasks: QueueTask[];
   selectors: PddSelectorConfig | null;
+  onOpenDraft: (shopId?: string | null, url?: string | null) => Promise<void>;
   onRefresh: () => Promise<void>;
 }
 
 const CHANNEL_LABEL: Record<BrowserChannel, string> = {
+  chromium: '内置独立浏览器（防串号）',
   msedge: '系统 Edge 浏览器',
   chrome: '系统 Chrome 浏览器',
-  chromium: '内置独立浏览器（防串号）',
 };
+
+const THROTTLE_PRESETS = [
+  { label: '快速', minMs: 1500, maxMs: 3000 },
+  { label: '标准', minMs: 2500, maxMs: 5500 },
+  { label: '稳妥', minMs: 5000, maxMs: 10000 },
+];
 
 export function ShopsLogsPage({
   shops,
   queueState,
   tasks,
   selectors,
+  onOpenDraft,
   onRefresh,
 }: Props) {
   const toast = useToast();
@@ -67,10 +86,22 @@ export function ShopsLogsPage({
   } | null>(null);
 
   const [busyShopId, setBusyShopId] = useState<string | null>(null);
+  const [busyTaskId, setBusyTaskId] = useState<string | null>(null);
+  const [switchingMode, setSwitchingMode] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
   const [previewShot, setPreviewShot] = useState<string | null>(null);
 
-  // Selector calibration state
+  // 日志筛选与展开状态（默认仅自动展开运行中/失败/待验证）
+  const [logStatusFilter, setLogStatusFilter] = useState<'all' | QueueTaskStatus>('all');
+  const [logShopFilter, setLogShopFilter] = useState('all');
+  const [logKeyword, setLogKeyword] = useState('');
+  const [expandedTaskIds, setExpandedTaskIds] = useState<Set<string>>(new Set());
+  const [collapsedTaskIds, setCollapsedTaskIds] = useState<Set<string>>(new Set());
+
+  // 选择器校准状态：用 rawTexts 保存原始多行文本，避免 onChange 吃掉回车换行
   const [selDraft, setSelDraft] = useState<PddSelectorConfig | null>(selectors);
+  const [rawSelectors, setRawSelectors] = useState<Record<string, string>>({});
+  const [savingSelectors, setSavingSelectors] = useState(false);
   const [probeShopId, setProbeShopId] = useState(shops[0]?.id || '');
   const [probeResult, setProbeResult] = useState<{
     url: string;
@@ -86,7 +117,17 @@ export function ShopsLogsPage({
   const [probing, setProbing] = useState(false);
 
   useEffect(() => {
-    setSelDraft(selectors ? structuredClone(selectors) : null);
+    if (!selectors) {
+      setSelDraft(null);
+      setRawSelectors({});
+      return;
+    }
+    setSelDraft(structuredClone(selectors));
+    const raw: Record<string, string> = {};
+    for (const f of selectors.fields) {
+      raw[f.key] = f.selectors.join('\n');
+    }
+    setRawSelectors(raw);
   }, [selectors]);
 
   useEffect(() => {
@@ -105,20 +146,49 @@ export function ShopsLogsPage({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [previewShot]);
 
+  const handleManualRefresh = async () => {
+    setRefreshing(true);
+    try {
+      await onRefresh();
+    } finally {
+      setRefreshing(false);
+    }
+  };
+
+  const handleSwitchMode = async (mode: 'pdd' | 'mock') => {
+    setSwitchingMode(true);
+    try {
+      await api.switchTargetMode(mode);
+      await onRefresh();
+      if (mode === 'pdd') {
+        toast.warning(
+          '已切换至「真实拼多多商家后台」，推送前请确认扫码登录并核实控件校准',
+        );
+      } else {
+        toast.info('已切换至「演练沙盒」，可安全验证完整推送链路');
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSwitchingMode(false);
+    }
+  };
+
   const handleCreateShop = async () => {
-    if (!newShopName.trim()) {
+    const name = newShopName.trim();
+    if (!name) {
       toast.warning('请输入新店铺名称');
       return;
     }
     try {
       await api.createShop({
-        name: newShopName,
+        name,
         browserChannel: newShopChannel,
-        defaultShippingTemplate: newShopShipping,
+        defaultShippingTemplate: newShopShipping.trim(),
       });
       setNewShopName('');
       await onRefresh();
-      toast.success(`已添加店铺「${newShopName}」`);
+      toast.success(`已添加店铺「${name}」`);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err));
     }
@@ -145,15 +215,19 @@ export function ShopsLogsPage({
     const ok = await confirm({
       title: `删除店铺「${shop.name}」？`,
       description:
-        '删除后将关闭该店关联的独立浏览器会话；已导入的商品若绑定了此店铺，需重新选择推送目标店。',
+        '删除后将关闭该店关联的独立浏览器会话；已绑定此店铺的商品会变为「未指定店铺」，可随时重新分配。',
       confirmLabel: '确认删除店铺',
       cancelLabel: '保留',
       tone: 'danger',
     });
     if (!ok) return;
-    await api.deleteShop(shop.id);
-    await onRefresh();
-    toast.success(`已删除店铺「${shop.name}」`);
+    try {
+      await api.deleteShop(shop.id);
+      await onRefresh();
+      toast.success(`已删除店铺「${shop.name}」`);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err));
+    }
   };
 
   const handleOpenLogin = async (shopId: string) => {
@@ -187,6 +261,73 @@ export function ShopsLogsPage({
     }
   };
 
+  const handleSetThrottle = async (minMs: number, maxMs: number) => {
+    try {
+      await api.updateQueueConfig({ throttleMinMs: minMs, throttleMaxMs: maxMs });
+      await onRefresh();
+      toast.success(`防风控间隔已设为 ${formatSecondsRange(minMs, maxMs)}`);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleRetryTask = async (task: QueueTask) => {
+    setBusyTaskId(task.id);
+    try {
+      await api.retryTask(task.id);
+      await onRefresh();
+      toast.info(`已重新加入队列：${task.styleCode}`);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyTaskId(null);
+    }
+  };
+
+  const handleCancelTask = async (task: QueueTask) => {
+    setBusyTaskId(task.id);
+    try {
+      await api.cancelTask(task.id);
+      await onRefresh();
+      toast.info(`已取消任务：${task.styleCode}`);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyTaskId(null);
+    }
+  };
+
+  const handleRetryAllFailed = async () => {
+    try {
+      const res = await api.retryAllFailedTasks();
+      await onRefresh();
+      toast.success(
+        res.tasks.length > 0
+          ? `已将 ${res.tasks.length} 个失败商品重新加入队列`
+          : '没有可重试的失败任务',
+      );
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleClearFinished = async () => {
+    const ok = await confirm({
+      title: '清理已结束的任务日志？',
+      description: '将删除所有「已存草稿」「失败」「已取消」的历史执行记录（不会影响工作台商品）。',
+      confirmLabel: '确认清理',
+      cancelLabel: '取消',
+    });
+    if (!ok) return;
+    try {
+      const res = await api.clearFinishedTasks();
+      await onRefresh();
+      toast.success(`已清理 ${res.clearedCount} 条历史记录`);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err));
+    }
+  };
+
   const handleProbeDom = async () => {
     if (!probeShopId) return;
     setProbing(true);
@@ -205,84 +346,144 @@ export function ShopsLogsPage({
 
   const handleSaveSelectors = async () => {
     if (!selDraft) return;
-    await api.saveSelectors(selDraft);
-    await onRefresh();
-    toast.success('发布页控件校准规则已保存');
+    setSavingSelectors(true);
+    try {
+      const normalized: PddSelectorConfig = {
+        ...selDraft,
+        fields: selDraft.fields.map((f) => ({
+          ...f,
+          selectors: (rawSelectors[f.key] ?? f.selectors.join('\n'))
+            .split('\n')
+            .map((s) => s.trim())
+            .filter(Boolean),
+        })),
+      };
+      await api.saveSelectors(normalized);
+      await onRefresh();
+      toast.success('发布页控件校准规则已保存');
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSavingSelectors(false);
+    }
   };
 
   const isMockMode = Boolean(selDraft?.publishUrl.includes('/mock-pdd/'));
+  const failedCount = tasks.filter((t) => t.status === 'failed').length;
+  const finishedCount = tasks.filter(
+    (t) =>
+      t.status === 'succeeded' ||
+      t.status === 'failed' ||
+      t.status === 'cancelled',
+  ).length;
+
+  const filteredTasks = useMemo(() => {
+    return tasks.filter((t) => {
+      if (logStatusFilter !== 'all' && t.status !== logStatusFilter) return false;
+      if (logShopFilter !== 'all' && t.shopId !== logShopFilter) return false;
+      if (logKeyword.trim()) {
+        const kw = logKeyword.toLowerCase();
+        return (
+          t.styleCode.toLowerCase().includes(kw) ||
+          t.productTitle.toLowerCase().includes(kw) ||
+          t.shopName.toLowerCase().includes(kw)
+        );
+      }
+      return true;
+    });
+  }, [tasks, logStatusFilter, logShopFilter, logKeyword]);
+
+  const isTaskExpanded = (task: QueueTask) => {
+    if (expandedTaskIds.has(task.id)) return true;
+    if (collapsedTaskIds.has(task.id)) return false;
+    return (
+      task.status === 'running' ||
+      task.status === 'failed' ||
+      task.status === 'paused_auth'
+    );
+  };
+
+  const toggleTaskExpand = (task: QueueTask) => {
+    const currently = isTaskExpanded(task);
+    if (currently) {
+      setExpandedTaskIds((prev) => {
+        const next = new Set(prev);
+        next.delete(task.id);
+        return next;
+      });
+      setCollapsedTaskIds((prev) => new Set(prev).add(task.id));
+    } else {
+      setCollapsedTaskIds((prev) => {
+        const next = new Set(prev);
+        next.delete(task.id);
+        return next;
+      });
+      setExpandedTaskIds((prev) => new Set(prev).add(task.id));
+    }
+  };
+
+  const curMin = queueState?.throttleMinMs ?? 2500;
+  const curMax = queueState?.throttleMaxMs ?? 5500;
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex gap-2">
           <button
             type="button"
             onClick={() => setSubTab('shops_logs')}
             className={`px-4 py-2 rounded-xl text-xs font-semibold transition-all ${
-              subTab === 'shops_logs'
-                ? 'bg-slate-900 text-white shadow-xs'
-                : 'bg-white border border-slate-200/80 text-slate-600 hover:bg-slate-50'
+              subTab === 'shops_logs' ? 'btn-dark' : 'btn-secondary'
             }`}
           >
-            多店铺管理与执行日志 ({tasks.length})
+            多店铺与执行日志 ({tasks.length})
           </button>
           <button
             type="button"
             onClick={() => setSubTab('selectors')}
             className={`px-4 py-2 rounded-xl text-xs font-semibold transition-all ${
-              subTab === 'selectors'
-                ? 'bg-slate-900 text-white shadow-xs'
-                : 'bg-white border border-slate-200/80 text-slate-600 hover:bg-slate-50'
+              subTab === 'selectors' ? 'btn-dark' : 'btn-secondary'
             }`}
           >
-            页面控件抓取与校准（高级）
+            页面控件校准（高级）
           </button>
         </div>
 
         <div className="flex items-center gap-2 text-xs">
-          <span className="text-slate-500">目标发布环境：</span>
+          <span className="text-slate-600 font-medium">目标发布环境：</span>
           <button
             type="button"
-            onClick={async () => {
-              await api.switchTargetMode('pdd');
-              await onRefresh();
-              toast.warning(
-                '已切换至「真实拼多多商家后台」，推草稿前请确认扫码登录并核实控件校准',
-              );
-            }}
-            className={`px-3 py-1.5 rounded-xl border font-medium transition-colors ${
+            disabled={switchingMode}
+            onClick={() => void handleSwitchMode('pdd')}
+            className={`px-3 py-1.5 rounded-xl border font-semibold transition-colors disabled:opacity-50 ${
               !isMockMode
-                ? 'bg-[#e02e24] text-white border-[#e02e24] shadow-2xs'
-                : 'bg-white text-slate-600 border-slate-300 hover:bg-slate-50'
+                ? 'bg-[#e02e24] text-white border-[#d4261c] shadow-2xs'
+                : 'btn-secondary'
             }`}
           >
-            真实拼多多商家后台
+            真实拼多多后台
           </button>
           <button
             type="button"
-            onClick={async () => {
-              await api.switchTargetMode('mock');
-              await onRefresh();
-              toast.info('已切换至「本地仿真演练页」，可安全验证完整推流链路');
-            }}
-            className={`px-3 py-1.5 rounded-xl border font-medium transition-colors ${
+            disabled={switchingMode}
+            onClick={() => void handleSwitchMode('mock')}
+            className={`px-3 py-1.5 rounded-xl border font-semibold transition-colors disabled:opacity-50 ${
               isMockMode
                 ? 'bg-amber-600 text-white border-amber-600 shadow-2xs'
-                : 'bg-white text-slate-600 border-slate-300 hover:bg-slate-50'
+                : 'btn-secondary'
             }`}
           >
-            本地仿真演练页（安全验证）
+            演练沙盒（安全测试）
           </button>
         </div>
       </div>
 
       {!isMockMode && (
-        <div className="px-4 py-3 rounded-xl bg-sky-50/80 border border-sky-200 text-sky-900 text-xs flex items-start gap-2.5">
-          <Info className="w-4 h-4 text-sky-600 shrink-0 mt-0.5" />
+        <div className="px-4 py-3 rounded-xl bg-rose-50/60 border border-rose-200/80 text-slate-800 text-xs flex items-start gap-2.5">
+          <Info className="w-4 h-4 text-[#d4261c] shrink-0 mt-0.5" />
           <div className="leading-relaxed">
             <strong>真实商家后台提示：</strong>
-            目前自动适配器会自动完成「类目选择、标题、基础属性、轮播主图、详情图、运费模板与点击保存草稿」；拼多多官方双规格 SKU 明细表（款式 × 机型报价）因各店铺类目页面改版差异较大，现阶段会自动触发「添加规格」区域，建议入草稿箱后在拼多多后台核对一次规格矩阵，或通过上方「页面控件抓取与校准」完善对应选择器。
+            当前适配器会自动完成「类目选择、标题、基础属性、轮播主图、详情图、运费模板与点击保存草稿」；拼多多官方双规格 SKU 明细表因各店铺页面改版差异较大，现阶段会自动触发「添加规格」区域，建议入草稿箱后点击「打开草稿箱」核对一次规格矩阵，或通过上方「页面控件校准」微调规则。
           </div>
         </div>
       )}
@@ -295,8 +496,11 @@ export function ShopsLogsPage({
               <div>
                 <h3 className="text-sm font-semibold text-slate-900 flex items-center gap-2">
                   <Store className="w-4 h-4 text-[#e02e24]" />
-                  拼多多多店铺配置（每个店铺独立隔离登录数据，互不串号）
+                  拼多多多店铺配置（独立隔离浏览器，互不串号）
                 </h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  提示：店铺的「默认运费模板」会优先覆盖商品模板里的运费模板设置。
+                </p>
               </div>
               <div className="flex flex-wrap items-center gap-2">
                 <input
@@ -304,14 +508,17 @@ export function ShopsLogsPage({
                   placeholder="新店铺名称，如 数码潮流专营店"
                   value={newShopName}
                   onChange={(e) => setNewShopName(e.target.value)}
-                  className="px-3 py-1.5 rounded-xl border border-slate-300 text-xs w-48"
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') void handleCreateShop();
+                  }}
+                  className="input-base px-3 py-1.5 text-xs w-48"
                 />
                 <select
                   value={newShopChannel}
                   onChange={(e) =>
                     setNewShopChannel(e.target.value as BrowserChannel)
                   }
-                  className="px-2.5 py-1.5 rounded-xl border border-slate-300 text-xs bg-white"
+                  className="select-base pl-2.5 py-1.5 text-xs"
                 >
                   <option value="chromium">{CHANNEL_LABEL.chromium}</option>
                   <option value="msedge">{CHANNEL_LABEL.msedge}</option>
@@ -322,12 +529,12 @@ export function ShopsLogsPage({
                   placeholder="默认运费模板"
                   value={newShopShipping}
                   onChange={(e) => setNewShopShipping(e.target.value)}
-                  className="px-3 py-1.5 rounded-xl border border-slate-300 text-xs w-32"
+                  className="input-base px-3 py-1.5 text-xs w-32"
                 />
                 <button
                   type="button"
                   onClick={() => void handleCreateShop()}
-                  className="inline-flex items-center gap-1 px-3.5 py-1.5 rounded-xl bg-slate-900 text-white text-xs font-medium hover:bg-slate-800"
+                  className="btn-dark inline-flex items-center gap-1 px-3.5 py-1.5 rounded-xl text-xs font-medium"
                 >
                   <Plus className="w-3.5 h-3.5" />
                   新增店铺
@@ -357,7 +564,7 @@ export function ShopsLogsPage({
                                   name: e.target.value,
                                 })
                               }
-                              className="w-full px-2.5 py-1 rounded-lg border border-slate-300 bg-white text-xs font-semibold"
+                              className="input-base w-full px-2.5 py-1.5 text-xs font-semibold"
                             />
                             <div className="flex gap-2">
                               <select
@@ -369,7 +576,7 @@ export function ShopsLogsPage({
                                       .value as BrowserChannel,
                                   })
                                 }
-                                className="flex-1 px-2 py-1 rounded-lg border border-slate-300 bg-white text-xs"
+                                className="select-base flex-1 pl-2 py-1 text-xs"
                               >
                                 <option value="chromium">
                                   {CHANNEL_LABEL.chromium}
@@ -391,14 +598,14 @@ export function ShopsLogsPage({
                                   })
                                 }
                                 placeholder="默认运费模板"
-                                className="w-32 px-2 py-1 rounded-lg border border-slate-300 bg-white text-xs"
+                                className="input-base w-32 px-2 py-1 text-xs"
                               />
                             </div>
                             <div className="flex gap-1.5">
                               <button
                                 type="button"
                                 onClick={() => void handleSaveShopEdit(shop.id)}
-                                className="px-2.5 py-1 rounded-lg bg-slate-900 text-white text-[11px] font-medium"
+                                className="btn-dark px-3 py-1 rounded-lg text-xs font-medium"
                               >
                                 保存
                               </button>
@@ -408,7 +615,7 @@ export function ShopsLogsPage({
                                   setEditingShopId(null);
                                   setEditShopDraft(null);
                                 }}
-                                className="px-2.5 py-1 rounded-lg border border-slate-300 bg-white text-[11px]"
+                                className="btn-secondary px-3 py-1 rounded-lg text-xs"
                               >
                                 取消
                               </button>
@@ -422,25 +629,23 @@ export function ShopsLogsPage({
                               </span>
                               <ShopLoginBadge status={shop.loginStatus} />
                               {isPaused && (
-                                <span className="px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 text-[11px] font-medium">
+                                <span className="px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 text-xs font-medium">
                                   队列已暂停
                                 </span>
                               )}
                               {isRunning && !isPaused && (
-                                <span className="px-2 py-0.5 rounded-full bg-indigo-100 text-indigo-700 text-[11px] font-medium">
+                                <span className="px-2 py-0.5 rounded-full bg-indigo-100 text-indigo-700 text-xs font-medium">
                                   自动填表中
                                 </span>
                               )}
                             </div>
-                            <div className="text-[11px] text-slate-500 mt-1.5 flex flex-wrap gap-x-3 gap-y-0.5">
+                            <div className="text-xs text-slate-600 mt-1.5 flex flex-wrap gap-x-3 gap-y-0.5">
+                              <span>{CHANNEL_LABEL[shop.browserChannel]}</span>
                               <span>
-                                浏览器：{CHANNEL_LABEL[shop.browserChannel]}
-                              </span>
-                              <span>
-                                运费模板：{shop.defaultShippingTemplate || '默认'}
+                                运费：{shop.defaultShippingTemplate || '沿用模板'}
                               </span>
                               <span title={shop.profileDir}>
-                                上次检测：{formatShortTime(shop.lastCheckedAt)}
+                                检测：{formatShortTime(shop.lastCheckedAt)}
                               </span>
                             </div>
                           </>
@@ -460,7 +665,7 @@ export function ShopsLogsPage({
                                   shop.defaultShippingTemplate,
                               });
                             }}
-                            className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-200/60"
+                            className="p-1.5 rounded-lg text-slate-500 hover:text-slate-800 hover:bg-slate-200/60"
                             title="编辑店铺信息"
                           >
                             <Pencil className="w-3.5 h-3.5" />
@@ -484,29 +689,49 @@ export function ShopsLogsPage({
                         type="button"
                         onClick={() => void handleOpenLogin(shop.id)}
                         disabled={busy}
-                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white border border-slate-300 text-xs font-medium hover:bg-slate-100 disabled:opacity-50"
+                        className="btn-secondary inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium disabled:opacity-50"
                       >
-                        <ExternalLink className="w-3.5 h-3.5" />
-                        {busy ? '处理中...' : '打开窗口扫码登录'}
+                        {busy ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <ExternalLink className="w-3.5 h-3.5" />
+                        )}
+                        {busy ? '处理中...' : '扫码登录'}
                       </button>
                       <button
                         type="button"
                         onClick={() => void handleCheckLogin(shop.id)}
                         disabled={busy}
-                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white border border-slate-300 text-xs font-medium hover:bg-slate-100 disabled:opacity-50"
+                        className="btn-secondary inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium disabled:opacity-50"
                       >
-                        <RefreshCw className="w-3.5 h-3.5" />
-                        检测登录态
+                        <RefreshCw
+                          className={`w-3.5 h-3.5 ${busy ? 'animate-spin' : ''}`}
+                        />
+                        检测登录
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void onOpenDraft(shop.id, selectors?.goodsListUrl)
+                        }
+                        className="btn-secondary inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium"
+                      >
+                        <FolderOpen className="w-3.5 h-3.5" />
+                        打开后台
                       </button>
                       {isPaused ? (
                         <button
                           type="button"
                           onClick={async () => {
-                            await api.resumeShopQueue(shop.id);
-                            await onRefresh();
-                            toast.success(`已恢复「${shop.name}」自动队列`);
+                            try {
+                              await api.resumeShopQueue(shop.id);
+                              await onRefresh();
+                              toast.success(`已恢复「${shop.name}」自动队列`);
+                            } catch (err) {
+                              toast.error(err instanceof Error ? err.message : String(err));
+                            }
                           }}
-                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-emerald-600 text-white text-xs font-medium hover:bg-emerald-700"
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-emerald-600 text-white text-xs font-semibold hover:bg-emerald-700"
                         >
                           <Play className="w-3.5 h-3.5" />
                           恢复队列
@@ -515,15 +740,18 @@ export function ShopsLogsPage({
                         <button
                           type="button"
                           onClick={async () => {
-                            await api.pauseShopQueue(shop.id);
-                            await onRefresh();
-                            toast.info(`已暂停「${shop.name}」新任务调度`);
+                            try {
+                              await api.pauseShopQueue(shop.id);
+                              await onRefresh();
+                              toast.info(`已暂停「${shop.name}」新任务调度`);
+                            } catch (err) {
+                              toast.error(err instanceof Error ? err.message : String(err));
+                            }
                           }}
-                          title="暂停后，新推入该店的任务将先排队等待"
-                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white border border-slate-300 text-xs text-slate-600 hover:bg-slate-100"
+                          className="btn-secondary inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs"
                         >
                           <Pause className="w-3.5 h-3.5" />
-                          暂停该店队列
+                          暂停队列
                         </button>
                       )}
                     </div>
@@ -535,136 +763,275 @@ export function ShopsLogsPage({
 
           {/* Task Execution Logs */}
           <div className="card-surface overflow-hidden">
-            <div className="p-4 border-b border-slate-200/80 flex items-center justify-between bg-slate-50/70">
-              <h3 className="text-xs font-semibold text-slate-900 tabular-nums">
-                草稿箱执行队列与日志（单店防风控随机间隔：
-                {queueState?.throttleMinMs ?? 2500} ~{' '}
-                {queueState?.throttleMaxMs ?? 5500}ms）
-              </h3>
-              <button
-                type="button"
-                onClick={() => void onRefresh()}
-                className="inline-flex items-center gap-1 px-3 py-1 rounded-lg border border-slate-300 bg-white text-xs hover:bg-slate-50"
-              >
-                <RefreshCw className="w-3.5 h-3.5" />
-                刷新
-              </button>
+            <div className="p-4 border-b border-slate-200/80 bg-slate-50/80 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex flex-wrap items-center gap-3">
+                  <h3 className="text-sm font-semibold text-slate-900">
+                    草稿箱执行队列与日志
+                  </h3>
+                  <div className="inline-flex items-center gap-1.5 text-xs text-slate-600 bg-white border border-slate-200 rounded-xl px-2.5 py-1">
+                    <Clock className="w-3.5 h-3.5 text-slate-500" />
+                    <span>防风控间隔：</span>
+                    {THROTTLE_PRESETS.map((preset) => {
+                      const active = curMin === preset.minMs && curMax === preset.maxMs;
+                      return (
+                        <button
+                          key={preset.label}
+                          type="button"
+                          onClick={() =>
+                            void handleSetThrottle(preset.minMs, preset.maxMs)
+                          }
+                          className={`px-2 py-0.5 rounded-md text-xs font-medium transition-colors ${
+                            active
+                              ? 'bg-slate-900 text-white'
+                              : 'text-slate-600 hover:bg-slate-100'
+                          }`}
+                          title={formatSecondsRange(preset.minMs, preset.maxMs)}
+                        >
+                          {preset.label}
+                        </button>
+                      );
+                    })}
+                    <span className="text-slate-500 tabular-nums pl-1">
+                      ({formatSecondsRange(curMin, curMax)})
+                    </span>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  {failedCount > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => void handleRetryAllFailed()}
+                      className="btn-dark inline-flex items-center gap-1 px-3 py-1.5 rounded-xl text-xs font-medium"
+                    >
+                      <RotateCcw className="w-3.5 h-3.5" />
+                      重试全部失败 ({failedCount})
+                    </button>
+                  )}
+                  {finishedCount > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => void handleClearFinished()}
+                      className="btn-secondary inline-flex items-center gap-1 px-3 py-1.5 rounded-xl text-xs font-medium"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      清理已结束
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    disabled={refreshing}
+                    onClick={() => void handleManualRefresh()}
+                    className="btn-secondary inline-flex items-center gap-1 px-3 py-1.5 rounded-xl text-xs font-medium"
+                  >
+                    <RefreshCw
+                      className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin' : ''}`}
+                    />
+                    刷新
+                  </button>
+                </div>
+              </div>
+
+              {tasks.length > 0 && (
+                <div className="flex flex-wrap items-center gap-2">
+                  <div className="relative">
+                    <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <input
+                      type="text"
+                      placeholder="搜索款号 / 标题 / 店铺..."
+                      value={logKeyword}
+                      onChange={(e) => setLogKeyword(e.target.value)}
+                      className="input-base pl-8 pr-3 py-1 text-xs w-52"
+                    />
+                  </div>
+                  <select
+                    value={logStatusFilter}
+                    onChange={(e) =>
+                      setLogStatusFilter(e.target.value as 'all' | QueueTaskStatus)
+                    }
+                    className="select-base pl-2.5 py-1 text-xs"
+                  >
+                    <option value="all">全部状态</option>
+                    <option value="running">填表中</option>
+                    <option value="queued">排队中</option>
+                    <option value="paused_auth">待扫码/验证</option>
+                    <option value="succeeded">已存草稿</option>
+                    <option value="failed">失败</option>
+                    <option value="cancelled">已取消</option>
+                  </select>
+                  <select
+                    value={logShopFilter}
+                    onChange={(e) => setLogShopFilter(e.target.value)}
+                    className="select-base pl-2.5 py-1 text-xs"
+                  >
+                    <option value="all">全部店铺</option>
+                    {shops.map((s) => (
+                      <option key={s.id} value={s.id}>
+                        {s.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
             </div>
 
-            {tasks.length === 0 ? (
-              <div className="py-12 text-center text-sm text-slate-400">
-                暂无推送任务记录
+            {filteredTasks.length === 0 ? (
+              <div className="py-12 text-center text-sm text-slate-500">
+                暂无匹配的推送任务记录
               </div>
             ) : (
               <div className="divide-y divide-slate-100">
-                {tasks.map((task) => (
-                  <div key={task.id} className="p-4 space-y-2.5">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex items-center gap-2.5 min-w-0">
-                        <TaskStatusBadge status={task.status} />
-                        <span className="font-mono text-xs bg-slate-100 px-2 py-0.5 rounded font-semibold">
-                          {task.styleCode}
-                        </span>
-                        <span className="font-semibold text-xs text-slate-900 truncate max-w-md">
-                          {task.productTitle}
-                        </span>
-                        <span className="text-xs text-slate-500 shrink-0">
-                          → {task.shopName}
-                        </span>
-                      </div>
-
-                      <div className="flex items-center gap-2 shrink-0">
-                        {task.screenshotPath && (
-                          <button
-                            type="button"
-                            onClick={() => setPreviewShot(task.screenshotPath)}
-                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-300 text-xs text-slate-700 hover:bg-slate-50"
-                          >
-                            <ImageIcon className="w-3.5 h-3.5" />
-                            查看现场截图
-                          </button>
-                        )}
-                        {(task.status === 'failed' ||
-                          task.status === 'cancelled') && (
-                          <button
-                            type="button"
-                            onClick={async () => {
-                              await api.retryTask(task.id);
-                              await onRefresh();
-                              toast.info(`已重新加入队列：${task.styleCode}`);
-                            }}
-                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-900 text-white text-xs hover:bg-slate-800"
-                          >
-                            <RotateCcw className="w-3.5 h-3.5" />
-                            重试
-                          </button>
-                        )}
-                        {(task.status === 'queued' ||
-                          task.status === 'paused_auth') && (
-                          <button
-                            type="button"
-                            onClick={async () => {
-                              await api.cancelTask(task.id);
-                              await onRefresh();
-                              toast.info(`已取消任务：${task.styleCode}`);
-                            }}
-                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-rose-200 text-rose-600 text-xs hover:bg-rose-50"
-                          >
-                            <XCircle className="w-3.5 h-3.5" />
-                            取消
-                          </button>
-                        )}
-                      </div>
-                    </div>
-
-                    {/* Progress */}
-                    <div className="flex items-center gap-3">
-                      <div className="flex-1 h-2 bg-slate-100 rounded-full overflow-hidden">
-                        <div
-                          className={`h-full transition-all duration-300 ${
-                            task.status === 'failed'
-                              ? 'bg-rose-500'
-                              : task.status === 'succeeded'
-                                ? 'bg-emerald-500'
-                                : task.status === 'paused_auth'
-                                  ? 'bg-amber-500'
-                                  : 'bg-indigo-600'
-                          }`}
-                          style={{ width: `${task.progress}%` }}
-                        />
-                      </div>
-                      <span className="text-xs text-slate-600 w-60 truncate text-right tabular-nums">
-                        {task.currentStep} ({task.progress}%)
-                      </span>
-                    </div>
-
-                    {task.errorMessage && (
-                      <div className="text-xs text-rose-700 bg-rose-50 px-3 py-2 rounded-lg border border-rose-200">
-                        {task.errorMessage}
-                      </div>
-                    )}
-
-                    {/* Recent log lines */}
-                    <div className="bg-slate-950 text-slate-200 rounded-xl p-3 font-mono text-[11px] max-h-32 overflow-y-auto space-y-0.5 tabular-nums">
-                      {task.logs.map((log, i) => (
-                        <div
-                          key={i}
-                          className={
-                            log.level === 'error'
-                              ? 'text-rose-400'
-                              : log.level === 'warn'
-                                ? 'text-amber-300'
-                                : log.level === 'success'
-                                  ? 'text-emerald-400'
-                                  : 'text-slate-300'
-                          }
+                {filteredTasks.map((task) => {
+                  const expanded = isTaskExpanded(task);
+                  const dur = formatDuration(task.startedAt, task.finishedAt);
+                  const busy = busyTaskId === task.id;
+                  return (
+                    <div key={task.id} className="px-4 py-3 space-y-2 hover:bg-slate-50/50 transition-colors">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <button
+                          type="button"
+                          onClick={() => toggleTaskExpand(task)}
+                          className="flex items-center gap-2 min-w-0 text-left flex-1"
                         >
-                          [{new Date(log.timestamp).toLocaleTimeString()}] {log.message}
+                          {expanded ? (
+                            <ChevronDown className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                          ) : (
+                            <ChevronRight className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                          )}
+                          <TaskStatusBadge status={task.status} />
+                          <span className="font-mono text-xs bg-slate-100 text-slate-800 px-2 py-0.5 rounded font-semibold shrink-0">
+                            {task.styleCode}
+                          </span>
+                          <span className="font-medium text-xs text-slate-900 truncate max-w-sm">
+                            {task.productTitle}
+                          </span>
+                          <span className="text-xs text-slate-500 shrink-0">
+                            → {task.shopName}
+                          </span>
+                          {dur && (
+                            <span className="text-xs text-slate-500 tabular-nums shrink-0">
+                              · {dur}
+                            </span>
+                          )}
+                        </button>
+
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <span className="text-xs text-slate-500 tabular-nums mr-1 hidden sm:inline">
+                            {formatShortTime(task.createdAt)}
+                          </span>
+                          {task.screenshotPath && (
+                            <button
+                              type="button"
+                              onClick={() => setPreviewShot(task.screenshotPath)}
+                              className="btn-secondary inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs"
+                            >
+                              <ImageIcon className="w-3.5 h-3.5" />
+                              截图
+                            </button>
+                          )}
+                          {(task.status === 'failed' ||
+                            task.status === 'cancelled') && (
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() => void handleRetryTask(task)}
+                              className="btn-dark inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs disabled:opacity-40"
+                            >
+                              <RotateCcw className="w-3 h-3" />
+                              重试
+                            </button>
+                          )}
+                          {(task.status === 'queued' ||
+                            task.status === 'paused_auth') && (
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() => void handleCancelTask(task)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-rose-200 text-rose-600 text-xs hover:bg-rose-50 disabled:opacity-40"
+                            >
+                              <XCircle className="w-3 h-3" />
+                              取消
+                            </button>
+                          )}
                         </div>
-                      ))}
+                      </div>
+
+                      {/* Slim progress line */}
+                      <div className="flex items-center gap-3 pl-5">
+                        <div className="flex-1 h-1.5 bg-slate-100 rounded-full overflow-hidden">
+                          <div
+                            className={`h-full transition-all duration-300 ${
+                              task.status === 'failed'
+                                ? 'bg-rose-500'
+                                : task.status === 'succeeded'
+                                  ? 'bg-emerald-500'
+                                  : task.status === 'paused_auth'
+                                    ? 'bg-amber-500'
+                                    : 'bg-indigo-600'
+                            }`}
+                            style={{ width: `${task.progress}%` }}
+                          />
+                        </div>
+                        <span className="text-xs text-slate-600 w-56 truncate text-right tabular-nums">
+                          {task.currentStep} ({task.progress}%)
+                        </span>
+                      </div>
+
+                      {task.errorMessage && (
+                        <div
+                          className={`ml-5 text-xs px-3 py-2 rounded-lg border ${
+                            task.status === 'succeeded'
+                              ? 'bg-amber-50 text-amber-900 border-amber-200'
+                              : 'bg-rose-50 text-rose-700 border-rose-200'
+                          }`}
+                        >
+                          {task.errorMessage}
+                        </div>
+                      )}
+
+                      {expanded && (
+                        <div className="ml-5 relative">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const txt = task.logs
+                                .map(
+                                  (l) =>
+                                    `[${new Date(l.timestamp).toLocaleTimeString()}] ${l.message}`,
+                                )
+                                .join('\n');
+                              void navigator.clipboard?.writeText(txt);
+                              toast.info('已复制该任务执行日志');
+                            }}
+                            className="absolute top-2 right-2 px-2 py-0.5 rounded bg-white/10 hover:bg-white/20 text-slate-200 text-xs inline-flex items-center gap-1"
+                          >
+                            <Copy className="w-3 h-3" />
+                            复制
+                          </button>
+                          <div className="bg-slate-950 text-slate-200 rounded-xl p-3 pr-20 font-mono text-[11px] max-h-40 overflow-y-auto space-y-0.5 tabular-nums">
+                            {task.logs.map((log, i) => (
+                              <div
+                                key={i}
+                                className={
+                                  log.level === 'error'
+                                    ? 'text-rose-400'
+                                    : log.level === 'warn'
+                                      ? 'text-amber-300'
+                                      : log.level === 'success'
+                                        ? 'text-emerald-400'
+                                        : 'text-slate-300'
+                                }
+                              >
+                                [{new Date(log.timestamp).toLocaleTimeString()}] {log.message}
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      )}
                     </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </div>
@@ -672,15 +1039,15 @@ export function ShopsLogsPage({
       )}
 
       {subTab === 'selectors' && selDraft && (
-        <div className="space-y-5">
+        <div className="space-y-4">
           <div className="card-surface p-5 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div>
                 <h3 className="text-sm font-semibold text-slate-900">
                   拼多多发布页控件校准 & 页面元素抓取
                 </h3>
-                <p className="text-xs text-slate-500 mt-0.5">
-                  在商家后台登录并打开发布新商品页后，点击「抓取页面控件」即可识别页面上的输入框与按钮规则，按需粘贴至下方候选项即可。
+                <p className="text-xs text-slate-600 mt-0.5">
+                  若拼多多后台改版导致填表失败，可抓取页面控件后按行粘贴至下方候选项（每行一条，支持直接按 Enter 换行）。
                 </p>
               </div>
               <div className="flex items-center gap-2">
@@ -692,23 +1059,32 @@ export function ShopsLogsPage({
                       description: '确定将发布页地址和各控件候选规则恢复为初始默认值吗？',
                       confirmLabel: '确认恢复',
                       cancelLabel: '取消',
+                      tone: 'danger',
                     });
                     if (!ok) return;
-                    const reset = await api.resetSelectors();
-                    setSelDraft(reset);
-                    await onRefresh();
-                    toast.info('已恢复默认页面校准配置');
+                    try {
+                      await api.resetSelectors();
+                      await onRefresh();
+                      toast.info('已恢复默认页面校准配置');
+                    } catch (err) {
+                      toast.error(err instanceof Error ? err.message : String(err));
+                    }
                   }}
-                  className="px-3 py-1.5 rounded-xl border border-slate-300 text-xs font-medium hover:bg-slate-50"
+                  className="btn-secondary px-3 py-1.5 rounded-xl text-xs font-medium"
                 >
                   恢复默认配置
                 </button>
                 <button
                   type="button"
+                  disabled={savingSelectors}
                   onClick={() => void handleSaveSelectors()}
-                  className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-xl bg-[#e02e24] text-white text-xs font-semibold hover:bg-[#c8231a] shadow-xs"
+                  className="btn-primary inline-flex items-center gap-1.5 px-4 py-1.5 rounded-xl text-xs font-semibold disabled:opacity-45"
                 >
-                  <Save className="w-3.5 h-3.5" />
+                  {savingSelectors ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Save className="w-3.5 h-3.5" />
+                  )}
                   保存校准配置
                 </button>
               </div>
@@ -716,7 +1092,7 @@ export function ShopsLogsPage({
 
             <div className="grid grid-cols-1 md:grid-cols-3 gap-3 card-inset p-3.5">
               <div>
-                <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                <label className="block text-xs font-semibold text-slate-600 mb-1">
                   发布新商品页 URL
                 </label>
                 <input
@@ -725,11 +1101,11 @@ export function ShopsLogsPage({
                   onChange={(e) =>
                     setSelDraft({ ...selDraft, publishUrl: e.target.value })
                   }
-                  className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-mono"
+                  className="input-base w-full px-2.5 py-1.5 text-xs font-mono"
                 />
               </div>
               <div>
-                <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                <label className="block text-xs font-semibold text-slate-600 mb-1">
                   商家后台登录 URL
                 </label>
                 <input
@@ -738,18 +1114,18 @@ export function ShopsLogsPage({
                   onChange={(e) =>
                     setSelDraft({ ...selDraft, loginUrl: e.target.value })
                   }
-                  className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-mono"
+                  className="input-base w-full px-2.5 py-1.5 text-xs font-mono"
                 />
               </div>
               <div>
-                <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                <label className="block text-xs font-semibold text-slate-600 mb-1">
                   选择店铺并抓取发布页元素
                 </label>
                 <div className="flex gap-1.5">
                   <select
                     value={probeShopId}
                     onChange={(e) => setProbeShopId(e.target.value)}
-                    className="flex-1 px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-xs"
+                    className="select-base flex-1 pl-2.5 py-1.5 text-xs"
                   >
                     {shops.map((s) => (
                       <option key={s.id} value={s.id}>
@@ -761,18 +1137,21 @@ export function ShopsLogsPage({
                     type="button"
                     onClick={() => void handleProbeDom()}
                     disabled={probing}
-                    className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-medium hover:bg-slate-800 whitespace-nowrap"
+                    className="btn-dark inline-flex items-center gap-1 px-3 py-1.5 rounded-xl text-xs font-medium whitespace-nowrap"
                   >
-                    <ScanSearch className="w-3.5 h-3.5" />
+                    {probing ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <ScanSearch className="w-3.5 h-3.5" />
+                    )}
                     {probing ? '抓取中...' : '抓取控件'}
                   </button>
                 </div>
               </div>
             </div>
 
-            {/* Selector list */}
             <div className="space-y-3">
-              {selDraft.fields.map((field, idx) => (
+              {selDraft.fields.map((field) => (
                 <div
                   key={field.key}
                   className="border border-slate-200 rounded-xl p-3 grid grid-cols-1 md:grid-cols-12 gap-3 items-start"
@@ -780,32 +1159,26 @@ export function ShopsLogsPage({
                   <div className="md:col-span-4">
                     <div className="text-xs font-semibold text-slate-900">
                       {field.label}
-                      <span className="ml-1.5 font-mono text-[11px] text-slate-400">
+                      <span className="ml-1.5 font-mono text-[11px] text-slate-500">
                         {field.key}
                       </span>
                     </div>
-                    <div className="text-[11px] text-slate-500 mt-0.5">
+                    <div className="text-xs text-slate-500 mt-0.5">
                       {field.description}
                     </div>
                   </div>
                   <div className="md:col-span-8">
                     <textarea
-                      rows={2}
-                      value={field.selectors.join('\n')}
-                      onChange={(e) => {
-                        const lines = e.target.value
-                          .split('\n')
-                          .map((s) => s.trim())
-                          .filter(Boolean);
-                        setSelDraft({
-                          ...selDraft,
-                          fields: selDraft.fields.map((f, i) =>
-                            i === idx ? { ...f, selectors: lines } : f,
-                          ),
-                        });
-                      }}
+                      rows={3}
+                      value={rawSelectors[field.key] ?? field.selectors.join('\n')}
+                      onChange={(e) =>
+                        setRawSelectors((prev) => ({
+                          ...prev,
+                          [field.key]: e.target.value,
+                        }))
+                      }
                       placeholder="每行一个候选定位规则，按优先级依次匹配"
-                      className="w-full px-3 py-1.5 rounded-lg border border-slate-300 text-xs font-mono"
+                      className="input-base w-full px-3 py-1.5 text-xs font-mono"
                     />
                   </div>
                 </div>
@@ -862,7 +1235,7 @@ export function ShopsLogsPage({
         </div>
       )}
 
-      {/* Screenshot Lightbox (fixed stopPropagation + Esc + close button) */}
+      {/* Screenshot Lightbox */}
       {previewShot && (
         <div
           onClick={() => setPreviewShot(null)}

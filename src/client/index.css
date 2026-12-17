@@ -4,7 +4,32 @@
   body {
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
       "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
-    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+  }
+
+  /* Tailwind v4 默认将 button 光标设为 default，显式恢复为小手 */
+  button:not(:disabled),
+  [role="button"]:not([aria-disabled="true"]),
+  select:not(:disabled),
+  summary,
+  a[href] {
+    cursor: pointer;
+  }
+
+  button:disabled,
+  select:disabled,
+  input:disabled {
+    cursor: not-allowed;
+  }
+
+  /* 隐藏原生数字输入框上下微调箭头，避免窄列挤压与误点 */
+  input[type="number"]::-webkit-inner-spin-button,
+  input[type="number"]::-webkit-outer-spin-button {
+    -webkit-appearance: none;
+    margin: 0;
+  }
+  input[type="number"] {
+    -moz-appearance: textfield;
+    appearance: textfield;
   }
 
   /* 统一细滚动条 */
@@ -16,32 +41,129 @@
     background: transparent;
   }
   ::-webkit-scrollbar-thumb {
-    background: rgba(148, 163, 184, 0.35);
+    background: rgba(100, 116, 139, 0.28);
     border-radius: 9999px;
   }
   ::-webkit-scrollbar-thumb:hover {
-    background: rgba(100, 116, 139, 0.55);
+    background: rgba(100, 116, 139, 0.5);
+  }
+}
+
+@layer components {
+  /* 使用真实 1px border 替代 box-shadow 描边，避免覆盖 Tailwind 的 ring-* 工具类 */
+  .card-surface {
+    background-color: #ffffff;
+    border: 1px solid rgba(15, 23, 42, 0.07);
+    border-radius: 1rem;
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.9),
+      0 1px 2px rgba(15, 23, 42, 0.035),
+      0 6px 18px -8px rgba(15, 23, 42, 0.06);
+  }
+
+  .card-inset {
+    background-color: #f8f9fb;
+    border: 1px solid rgba(15, 23, 42, 0.065);
+    border-radius: 0.75rem;
+  }
+
+  /* 主操作按钮：微纵向渐变 + 顶部 1px 内高光 + 轻弥散红影 + 按压回弹 */
+  .btn-primary {
+    background-image: linear-gradient(180deg, #ee4036 0%, #d4261c 100%);
+    color: #ffffff;
+    border: 1px solid rgba(185, 28, 20, 0.9);
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.24),
+      0 1px 2px rgba(185, 28, 20, 0.24),
+      0 4px 12px -4px rgba(224, 46, 36, 0.36);
+    transition: transform 0.12s ease, box-shadow 0.15s ease, filter 0.15s ease, opacity 0.15s ease;
+  }
+  .btn-primary:hover:not(:disabled) {
+    filter: brightness(1.04);
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.28),
+      0 2px 4px rgba(185, 28, 20, 0.28),
+      0 8px 18px -6px rgba(224, 46, 36, 0.45);
+  }
+  .btn-primary:active:not(:disabled) {
+    transform: scale(0.985);
+    filter: brightness(0.98);
+  }
+
+  .btn-dark {
+    background-image: linear-gradient(180deg, #1e293b 0%, #0f172a 100%);
+    color: #ffffff;
+    border: 1px solid #0f172a;
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.14),
+      0 1px 2px rgba(15, 23, 42, 0.18);
+    transition: transform 0.12s ease, box-shadow 0.15s ease, filter 0.15s ease, opacity 0.15s ease;
+  }
+  .btn-dark:hover:not(:disabled) {
+    filter: brightness(1.1);
+  }
+  .btn-dark:active:not(:disabled) {
+    transform: scale(0.985);
+  }
+
+  .btn-secondary {
+    background-color: #ffffff;
+    color: #334155;
+    border: 1px solid rgba(15, 23, 42, 0.12);
+    box-shadow: 0 1px 1.5px rgba(15, 23, 42, 0.03);
+    transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease, transform 0.12s ease;
+  }
+  .btn-secondary:hover:not(:disabled) {
+    background-color: #f8fafc;
+    border-color: rgba(15, 23, 42, 0.2);
+    color: #0f172a;
+  }
+  .btn-secondary:active:not(:disabled) {
+    transform: scale(0.985);
+  }
+
+  .input-base {
+    background-color: #ffffff;
+    border: 1px solid rgba(15, 23, 42, 0.14);
+    border-radius: 0.75rem;
+    color: #0f172a;
+    transition: border-color 0.14s ease, box-shadow 0.14s ease, background-color 0.14s ease;
+  }
+  .input-base:hover:not(:disabled):not(:focus) {
+    border-color: rgba(15, 23, 42, 0.24);
+  }
+  .input-base:focus {
+    outline: none;
+    border-color: rgba(15, 23, 42, 0.45);
+    box-shadow: 0 0 0 3px rgba(15, 23, 42, 0.08);
+  }
+
+  .select-base {
+    appearance: none;
+    background-color: #ffffff;
+    border: 1px solid rgba(15, 23, 42, 0.14);
+    border-radius: 0.75rem;
+    color: #1e293b;
+    padding-right: 2rem;
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='%2364748b' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+    background-repeat: no-repeat;
+    background-position: right 0.6rem center;
+    background-size: 14px;
+    transition: border-color 0.14s ease, box-shadow 0.14s ease;
+  }
+  .select-base:hover:not(:disabled):not(:focus) {
+    border-color: rgba(15, 23, 42, 0.24);
+  }
+  .select-base:focus {
+    outline: none;
+    border-color: rgba(15, 23, 42, 0.45);
+    box-shadow: 0 0 0 3px rgba(15, 23, 42, 0.08);
   }
 }
 
 @layer utilities {
   .tabular-nums {
     font-variant-numeric: tabular-nums;
-  }
-
-  .card-surface {
-    background-color: #ffffff;
-    border-radius: 1rem;
-    box-shadow:
-      0 1px 2px rgba(15, 23, 42, 0.04),
-      0 6px 20px -6px rgba(15, 23, 42, 0.05),
-      0 0 0 1px rgba(15, 23, 42, 0.055);
-  }
-
-  .card-inset {
-    background-color: #f8f9fb;
-    border-radius: 0.75rem;
-    box-shadow: inset 0 0 0 1px rgba(15, 23, 42, 0.06);
   }
 
   .animate-drawer-in {
@@ -54,6 +176,10 @@
 
   .animate-pop-in {
     animation: popIn 0.18s cubic-bezier(0.16, 1, 0.3, 1) both;
+  }
+
+  .animate-dock-up {
+    animation: dockUp 0.2s cubic-bezier(0.16, 1, 0.3, 1) both;
   }
 }
 
@@ -85,5 +211,16 @@
   to {
     opacity: 1;
     transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes dockUp {
+  from {
+    opacity: 0;
+    transform: translate(-50%, 14px) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translate(-50%, 0) scale(1);
   }
 }

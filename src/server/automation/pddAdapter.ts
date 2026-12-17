@@ -28,6 +28,7 @@ export interface AdapterCallbacks {
 export interface PublishDraftResult {
   draftUrl: string;
   screenshotPath: string;
+  verified: boolean;
 }
 
 export interface DomProbeElement {
@@ -253,7 +254,22 @@ export async function executePublishToDraft(params: {
       template.categoryPath[template.categoryPath.length - 1] || '手机保护套/壳';
     callbacks.onLog('info', `检测到类目搜索框，自动输入类目: ${leafCategory}`);
     await categoryInput.locator.fill(leafCategory);
-    await page.waitForTimeout(600);
+    await page.waitForTimeout(700);
+
+    // 尝试点击搜索结果下拉中的匹配类目（兼容真实后台下拉列表；演练页无此项则静默跳过）
+    const catOption = await findFirstLocator(
+      page,
+      [
+        `[role="option"]:has-text("${leafCategory}")`,
+        `[class*="category"] li:has-text("${leafCategory}")`,
+        `[class*="suggest"] li:has-text("${leafCategory}")`,
+      ],
+      1000,
+    );
+    if (catOption) {
+      await catOption.locator.click().catch(() => {});
+      await page.waitForTimeout(400);
+    }
 
     const confirmBtn = await findFirstLocator(
       page,
@@ -446,15 +462,19 @@ export async function executePublishToDraft(params: {
     callbacks.onLog('success', `成功保存到草稿箱（命中提示: ${toastMatched}）`);
   } else {
     callbacks.onLog(
-      'info',
-      '已触发保存草稿操作（未检测到标准成功Toast，建议在草稿箱列表核实）',
+      'warn',
+      '已触发保存草稿操作，但未检测到保存成功提示（可能存在必填项校验，请打开草稿箱核实）',
     );
   }
 
-  callbacks.onStep('已加入草稿箱', 100);
+  callbacks.onStep(
+    toastMatched ? '已加入草稿箱' : '已点击保存（待核实）',
+    100,
+  );
   return {
     draftUrl: page.url(),
     screenshotPath: shot,
+    verified: Boolean(toastMatched),
   };
 }
 

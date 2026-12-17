@@ -1,6 +1,7 @@
 import type {
   CaseTemplate,
   DeviceModel,
+  ImageFitMode,
   PddSelectorConfig,
   ProductItem,
   ProductSku,
@@ -64,19 +65,44 @@ function buildSkusForDemo(
   models: DeviceModel[],
   variants: ProductVariant[],
   baseOverride: number | null,
-): ProductSku[] {
+  options?: { resetVariantRules?: boolean; existingSkus?: ProductSku[] },
+): { variants: ProductVariant[]; skus: ProductSku[] } {
   const basePrice = baseOverride && baseOverride > 0 ? baseOverride : tpl.baseGroupPrice;
   const selectedIds = new Set(tpl.modelSelections.map((m) => m.modelId));
-  const selectedModels = models.filter((m) => selectedIds.has(m.id));
+  const selectedModels = models
+    .filter((m) => selectedIds.has(m.id))
+    .sort((a, b) => a.sortOrder - b.sortOrder);
+  const existingMap = new Map(
+    (options?.existingSkus || []).map((s) => [`${s.variantId}::${s.modelId}`, s]),
+  );
+
+  const enrichedVariants = variants.map((v) => {
+    let delta = 0;
+    for (const r of tpl.variantPriceRules) {
+      if (r.keyword.trim() && v.name.toLowerCase().includes(r.keyword.toLowerCase())) {
+        delta += Number(r.priceDelta) || 0;
+      }
+    }
+    return {
+      ...v,
+      priceDelta: options?.resetVariantRules
+        ? delta
+        : v.priceDelta !== 0
+          ? v.priceDelta
+          : delta,
+    };
+  });
+
   const skus: ProductSku[] = [];
-  for (const v of variants) {
+  for (const v of enrichedVariants) {
     for (const m of selectedModels) {
+      const existing = existingMap.get(`${v.id}::${m.id}`);
       const override = tpl.modelSelections.find((s) => s.modelId === m.id)?.priceDeltaOverride;
       const modelDelta = override ?? m.priceDelta;
-      const groupPrice = Math.round((basePrice + v.priceDelta + modelDelta) * 100) / 100;
+      const groupPrice = Math.max(0.01, Math.round((basePrice + v.priceDelta + modelDelta) * 100) / 100);
       const singlePrice = Math.round((groupPrice + tpl.singlePriceMarkup) * 100) / 100;
       skus.push({
-        id: `sku-${styleCode}-${v.code}-${m.code}`,
+        id: existing?.id || `sku-${styleCode}-${v.code}-${m.code}`,
         variantId: v.id,
         variantName: v.name,
         modelId: m.id,
@@ -85,13 +111,13 @@ function buildSkusForDemo(
         skuCode: `${styleCode}-${v.code}-${m.code}`,
         groupPrice,
         singlePrice,
-        stock: tpl.defaultStock,
+        stock: existing ? existing.stock : tpl.defaultStock,
         imagePath: v.imagePath,
-        enabled: true,
+        enabled: v.enabled ? (existing ? existing.enabled : true) : false,
       });
     }
   }
-  return skus;
+  return { variants: enrichedVariants, skus };
 }
 
 function createInitialState(): DemoState {
@@ -148,9 +174,9 @@ function createInitialState(): DemoState {
       流行元素: '彩绘/防摔/气囊',
       风格: '可爱/创意/ins风',
     },
-    titleTemplate: '适用{brand}{coreModels}{material}{style}{name}新款全包防摔手机壳',
+    titleTemplate: '适用{brand}{coreModels}{material}{name}防摔手机壳',
     brandLabel: '苹果',
-    coreModelsLabel: 'iPhone16/15ProMax/14',
+    coreModelsLabel: '16/15/14ProMax',
     materialLabel: '液态硅胶',
     styleLabel: '高级感',
     skuCodePattern: '{styleCode}-{variantCode}-{modelCode}',
@@ -181,7 +207,7 @@ function createInitialState(): DemoState {
       保护套质地: '素皮',
       风格: '商务/简约',
     },
-    titleTemplate: '适用{brand}{coreModels}{material}{style}{name}高端防摔保护壳',
+    titleTemplate: '适用{brand}{coreModels}{material}{name}防摔手机壳',
     brandLabel: '华为',
     coreModelsLabel: 'Mate70/Pura70Pro',
     materialLabel: '素皮',
@@ -219,7 +245,7 @@ function createInitialState(): DemoState {
     id: 'prod-demo-101',
     styleCode: 'KC101',
     name: '奶油小熊气囊壳',
-    title: '适用苹果16Promax手机壳可爱奶油小熊iPhone15/14全包防摔软壳女',
+    title: '适用苹果16/15ProMax手机壳奶油小熊液态硅胶防摔软壳',
     templateId: tplApple.id,
     targetShopId: 'shop-demo-1',
     sourceDir: 'D:\\手机壳素材\\12月新款\\KC101_奶油小熊气囊壳',
@@ -277,10 +303,10 @@ function createInitialState(): DemoState {
       },
     ],
     variants: kc101Variants,
-    skus: buildSkusForDemo('KC101', tplApple, models, kc101Variants, 15.8),
+    skus: buildSkusForDemo('KC101', tplApple, models, kc101Variants, 15.8).skus,
     baseGroupPrice: 15.8,
     attributesOverride: {},
-    notes: '主推款，支持磁吸加价 +5 元，可点右上角「专注过款」体验键盘流操作',
+    notes: '主推款，支持磁吸加价 +5 元，可点右上角「专注审款」体验键盘流操作',
     imageCheckSummary: { total: 6, compliant: 5, fixed: 1, errors: 0, warnings: [] },
     lastTaskId: null,
     lastError: null,
@@ -342,7 +368,7 @@ function createInitialState(): DemoState {
       },
     ],
     variants: kc102Variants,
-    skus: buildSkusForDemo('KC102', tplApple, models, kc102Variants, 19.9),
+    skus: buildSkusForDemo('KC102', tplApple, models, kc102Variants, 19.9).skus,
     baseGroupPrice: 19.9,
     attributesOverride: {},
     notes: '商务款支架，已完成草稿箱自动入库演示',
@@ -390,7 +416,7 @@ function createInitialState(): DemoState {
     ],
     detailImages: [],
     variants: kc103Variants,
-    skus: buildSkusForDemo('KC103', tplHuawei, models, kc103Variants, 26.8),
+    skus: buildSkusForDemo('KC103', tplHuawei, models, kc103Variants, 26.8).skus,
     baseGroupPrice: 26.8,
     attributesOverride: {},
     notes: '华为专场款',
@@ -561,8 +587,23 @@ export const demoApi = {
   async deleteShop(id: string): Promise<{ deleted: boolean }> {
     const state = loadState();
     state.shops = state.shops.filter((s) => s.id !== id);
+    state.products = state.products.map((p) =>
+      p.targetShopId === id ? { ...p, targetShopId: null } : p,
+    );
     saveState(state);
     return { deleted: true };
+  },
+
+  async openShopUrl(_id: string, url?: string) {
+    return { ok: true, url: url || 'https://mms.pinduoduo.com/goods/goods_list' };
+  },
+
+  async pickFolder() {
+    throw new Error('在线演示版无法浏览本机硬盘，请本地运行 npm start 体验');
+  },
+
+  async openFolder() {
+    throw new Error('在线演示版无法打开本地文件夹，请本地运行 npm start 体验');
   },
 
   async openShopLogin(id: string) {
@@ -724,15 +765,23 @@ export const demoApi = {
     rootDir?: string;
     templateId: string;
     targetShopId: string | null;
-  }): Promise<{ imported: ProductItem[] }> {
+    duplicateMode?: 'skip' | 'overwrite' | 'copy';
+    fitMode?: ImageFitMode;
+  }): Promise<{ imported: ProductItem[]; skippedCount?: number }> {
     const state = loadState();
     const tpl =
       state.templates.find((t) => t.id === payload.templateId) ||
       state.templates[0];
     const now = new Date().toISOString();
     const imported: ProductItem[] = [];
+    let skippedCount = 0;
 
     for (const fp of payload.folderPaths) {
+      const existingIdx = state.products.findIndex((p) => p.sourceDir === fp);
+      if (existingIdx >= 0 && payload.duplicateMode === 'skip') {
+        skippedCount++;
+        continue;
+      }
       const folderName = fp.split(/[/\\]/).pop() || 'KC_NEW';
       const [codePart, ...nameParts] = folderName.split('_');
       const styleCode = (codePart || 'KC109').toUpperCase();
@@ -818,7 +867,7 @@ export const demoApi = {
           },
         ],
         variants,
-        skus: buildSkusForDemo(styleCode, tpl, state.models, variants, null),
+        skus: buildSkusForDemo(styleCode, tpl, state.models, variants, null).skus,
         baseGroupPrice: null,
         attributesOverride: {},
         notes: '在线演示批量导入生成',
@@ -829,12 +878,18 @@ export const demoApi = {
         createdAt: now,
         updatedAt: now,
       };
-      state.products.unshift(item);
-      imported.push(item);
+      const existingIdx2 = state.products.findIndex((p) => p.sourceDir === fp);
+      if (existingIdx2 >= 0 && payload.duplicateMode === 'overwrite') {
+        state.products[existingIdx2] = { ...item, id: state.products[existingIdx2].id };
+        imported.push(state.products[existingIdx2]);
+      } else {
+        state.products.unshift(item);
+        imported.push(item);
+      }
     }
 
     saveState(state);
-    return { imported };
+    return { imported, skippedCount };
   },
 
   async listProducts(): Promise<ProductItem[]> {
@@ -863,6 +918,7 @@ export const demoApi = {
       templateId: string;
       preserveCustomTitle?: boolean;
       baseGroupPrice?: number | null;
+      resetVariantRules?: boolean;
     },
   ): Promise<ProductItem> {
     const state = loadState();
@@ -876,6 +932,18 @@ export const demoApi = {
       payload.baseGroupPrice !== undefined
         ? payload.baseGroupPrice
         : prev.baseGroupPrice;
+    const built = buildSkusForDemo(
+      prev.styleCode,
+      tpl,
+      state.models,
+      prev.variants,
+      basePrice,
+      {
+        resetVariantRules:
+          payload.resetVariantRules ?? tpl.id !== prev.templateId,
+        existingSkus: prev.skus,
+      },
+    );
     const next: ProductItem = {
       ...prev,
       templateId: tpl.id,
@@ -883,13 +951,8 @@ export const demoApi = {
       title: payload.preserveCustomTitle
         ? prev.title
         : renderTemplateTitlePreview(tpl, prev.name, prev.styleCode),
-      skus: buildSkusForDemo(
-        prev.styleCode,
-        tpl,
-        state.models,
-        prev.variants,
-        basePrice,
-      ),
+      variants: built.variants,
+      skus: built.skus,
       updatedAt: new Date().toISOString(),
     };
     state.products[idx] = next;
@@ -897,14 +960,20 @@ export const demoApi = {
     return next;
   },
 
-  async reprocessImages(id: string): Promise<ProductItem> {
+  async reprocessImages(
+    id: string,
+    _options?: { fitMode?: ImageFitMode; rescanFolder?: boolean },
+  ): Promise<ProductItem> {
     const state = loadState();
     const p = state.products.find((item) => item.id === id);
     if (!p) throw new Error('商品不存在');
     return p;
   },
 
-  async rebuildTitle(id: string): Promise<ProductItem> {
+  async rebuildTitle(
+    id: string,
+    options?: { previewOnly?: boolean },
+  ): Promise<ProductItem> {
     const state = loadState();
     const idx = state.products.findIndex((p) => p.id === id);
     if (idx < 0) throw new Error('商品不存在');
@@ -912,13 +981,101 @@ export const demoApi = {
     const tpl =
       state.templates.find((t) => t.id === item.templateId) ||
       state.templates[0];
+    const title = renderTemplateTitlePreview(tpl, item.name, item.styleCode);
+    if (options?.previewOnly) {
+      return { ...item, title };
+    }
     state.products[idx] = {
       ...item,
-      title: renderTemplateTitlePreview(tpl, item.name, item.styleCode),
+      title,
       updatedAt: new Date().toISOString(),
     };
     saveState(state);
     return state.products[idx];
+  },
+
+  async cloneProduct(id: string, targetShopId?: string | null): Promise<ProductItem> {
+    const state = loadState();
+    const existing = state.products.find((p) => p.id === id);
+    if (!existing) throw new Error('商品不存在');
+    const now = new Date().toISOString();
+    const cloned: ProductItem = {
+      ...structuredClone(existing),
+      id: `prod-${Math.random().toString(36).slice(2, 8)}`,
+      styleCode: `${existing.styleCode}-COPY`,
+      targetShopId:
+        targetShopId !== undefined ? targetShopId : existing.targetShopId,
+      status: 'ready',
+      lastTaskId: null,
+      lastError: null,
+      pddDraftUrl: null,
+      createdAt: now,
+      updatedAt: now,
+    };
+    state.products.unshift(cloned);
+    saveState(state);
+    return cloned;
+  },
+
+  async batchUpdateProducts(payload: {
+    ids: string[];
+    targetShopId?: string | null;
+    templateId?: string;
+    preserveCustomTitle?: boolean;
+    priceDelta?: number;
+    priceEnding?: number;
+  }): Promise<{ updatedCount: number }> {
+    const state = loadState();
+    const idSet = new Set(payload.ids);
+    const tpl = payload.templateId
+      ? state.templates.find((t) => t.id === payload.templateId)
+      : undefined;
+    let updatedCount = 0;
+    const now = new Date().toISOString();
+    state.products = state.products.map((p) => {
+      if (!idSet.has(p.id)) return p;
+      updatedCount++;
+      let next = { ...p, updatedAt: now };
+      if (payload.targetShopId !== undefined) {
+        next.targetShopId = payload.targetShopId;
+      }
+      if (tpl) {
+        const built = buildSkusForDemo(
+          next.styleCode,
+          tpl,
+          state.models,
+          next.variants,
+          next.baseGroupPrice,
+          { resetVariantRules: tpl.id !== next.templateId, existingSkus: next.skus },
+        );
+        next = {
+          ...next,
+          templateId: tpl.id,
+          title: payload.preserveCustomTitle
+            ? next.title
+            : renderTemplateTitlePreview(tpl, next.name, next.styleCode),
+          variants: built.variants,
+          skus: built.skus,
+        };
+      }
+      if (payload.priceDelta !== undefined || payload.priceEnding !== undefined) {
+        next.skus = next.skus.map((s) => {
+          if (!s.enabled) return s;
+          const diff = Math.max(0, s.singlePrice - s.groupPrice);
+          let g = s.groupPrice;
+          if (payload.priceDelta !== undefined) {
+            g = Math.max(0.01, Math.round((g + payload.priceDelta) * 100) / 100);
+          }
+          if (payload.priceEnding !== undefined) {
+            g = Math.round((Math.floor(g) + payload.priceEnding) * 100) / 100 || payload.priceEnding;
+          }
+          return { ...s, groupPrice: g, singlePrice: Math.round((g + diff) * 100) / 100 };
+        });
+      }
+      return next;
+    });
+    saveState(state);
+    return { updatedCount };
   },
 
   async deleteProduct(id: string): Promise<{ deleted: boolean }> {
@@ -1001,7 +1158,7 @@ export const demoApi = {
           {
             timestamp: now,
             level: 'info',
-            message: `任务创建：目标店铺「${shop.name}」（演示模拟推流）`,
+            message: `任务创建：目标店铺「${shop.name}」（演示模拟推送）`,
           },
         ],
         startedAt: null,
@@ -1068,12 +1225,77 @@ export const demoApi = {
     if (!task) throw new Error('任务不存在');
     task.status = 'cancelled';
     task.currentStep = '任务已手动取消';
+    task.finishedAt = new Date().toISOString();
     const prod = s.products.find((p) => p.id === task.productId);
-    if (prod && prod.status === 'queued') {
+    if (prod && (prod.status === 'queued' || prod.status === 'paused_auth')) {
       prod.status = 'ready';
     }
     saveState(s);
     return task;
+  },
+
+  async retryAllFailedTasks(): Promise<{ tasks: QueueTask[] }> {
+    const s = loadState();
+    const failed = s.tasks.filter((t) => t.status === 'failed');
+    const seen = new Set<string>();
+    const created: QueueTask[] = [];
+    for (const t of failed) {
+      if (seen.has(t.productId)) continue;
+      seen.add(t.productId);
+      const res = await this.enqueueProducts({
+        productIds: [t.productId],
+        shopId: t.shopId,
+        headless: t.headless,
+      });
+      created.push(...res.tasks);
+    }
+    return { tasks: created };
+  },
+
+  async clearFinishedTasks(): Promise<{ clearedCount: number }> {
+    const s = loadState();
+    const before = s.tasks.length;
+    s.tasks = s.tasks.filter(
+      (t) =>
+        t.status === 'queued' ||
+        t.status === 'running' ||
+        t.status === 'paused_auth',
+    );
+    saveState(s);
+    return { clearedCount: before - s.tasks.length };
+  },
+
+  async exportConfigBackup() {
+    const s = loadState();
+    return {
+      exportedAt: new Date().toISOString(),
+      version: '1.0',
+      templates: s.templates,
+      models: s.models,
+    };
+  },
+
+  async importConfigBackup(payload: {
+    templates?: CaseTemplate[];
+    models?: DeviceModel[];
+  }) {
+    const s = loadState();
+    let modelCount = 0;
+    let templateCount = 0;
+    for (const m of payload.models || []) {
+      const i = s.models.findIndex((x) => x.id === m.id);
+      if (i >= 0) s.models[i] = m;
+      else s.models.push(m);
+      modelCount++;
+    }
+    for (const t of payload.templates || []) {
+      const i = s.templates.findIndex((x) => x.id === t.id);
+      if (i >= 0) s.templates[i] = t;
+      else s.templates.unshift(t);
+      templateCount++;
+    }
+    saveState(s);
+    return { modelCount, templateCount };
   },
 
   async getSelectors() {

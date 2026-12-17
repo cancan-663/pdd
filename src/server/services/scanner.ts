@@ -7,10 +7,12 @@ import type {
   CaseTemplate,
   DeviceModel,
   ImageAsset,
+  ImageFitMode,
   ImageRole,
   ProductItem,
   ProductVariant,
   ScanFolderPreviewItem,
+  Shop,
 } from '../../shared/types.js';
 import { processAllProductImages } from './imageProcessor.js';
 import {
@@ -30,6 +32,7 @@ export interface ExcelOverrideRow {
   title?: string;
   baseGroupPrice?: number;
   templateName?: string;
+  shopName?: string;
   notes?: string;
 }
 
@@ -110,16 +113,27 @@ export function loadExcelOverrides(rootDir: string): Map<string, ExcelOverrideRo
           row['folder'];
         if (!keyRaw) continue;
         const key = String(keyRaw).trim();
-        const priceRaw = row['基准价'] ?? row['团购价'] ?? row['价格'] ?? row['price'];
+        const priceRaw =
+          row['拼单价'] ??
+          row['基准价'] ??
+          row['团购价'] ??
+          row['价格'] ??
+          row['单价'] ??
+          row['price'];
         const parsedPrice =
           priceRaw !== undefined && priceRaw !== '' ? Number(priceRaw) : undefined;
+        const tplRaw = row['模板'] ?? row['模板名'] ?? row['套用模板'] ?? row['template'];
+        const shopRaw = row['店铺'] ?? row['店铺名'] ?? row['目标店铺'] ?? row['shop'];
+        const titleRaw = row['标题'] ?? row['商品标题'] ?? row['title'];
+        const notesRaw = row['备注'] ?? row['notes'];
 
         map.set(key.toLowerCase(), {
           key,
-          title: row['标题'] ?? row['商品标题'] ?? row['title'] ? String(row['标题'] ?? row['商品标题'] ?? row['title']).trim() : undefined,
+          title: titleRaw ? String(titleRaw).trim() : undefined,
           baseGroupPrice: parsedPrice && !Number.isNaN(parsedPrice) ? parsedPrice : undefined,
-          templateName: row['模板'] ?? row['模板名'] ?? row['template'] ? String(row['模板'] ?? row['模板名'] ?? row['template']).trim() : undefined,
-          notes: row['备注'] ?? row['notes'] ? String(row['备注'] ?? row['notes']).trim() : undefined,
+          templateName: tplRaw ? String(tplRaw).trim() : undefined,
+          shopName: shopRaw ? String(shopRaw).trim() : undefined,
+          notes: notesRaw ? String(notesRaw).trim() : undefined,
         });
       }
     } catch {
@@ -243,6 +257,8 @@ export function previewMaterialDirectory(
       excelMatched: Boolean(excel),
       excelTitle: excel?.title,
       excelBasePrice: excel?.baseGroupPrice,
+      excelTemplateName: excel?.templateName,
+      excelShopName: excel?.shopName,
       warnings,
       alreadyImported: existingSourceDirs.has(folderPath),
     });
@@ -258,10 +274,23 @@ export async function importProductFolder(params: {
   folderPath: string;
   rootDir?: string;
   template: CaseTemplate;
+  allTemplates?: CaseTemplate[];
+  allShops?: Shop[];
   allModels: DeviceModel[];
   targetShopId: string | null;
+  existingProduct?: ProductItem | null;
+  fitMode?: ImageFitMode;
 }): Promise<ProductItem> {
-  const { folderPath, template, allModels, targetShopId } = params;
+  const {
+    folderPath,
+    template: fallbackTemplate,
+    allTemplates = [],
+    allShops = [],
+    allModels,
+    targetShopId: fallbackShopId,
+    existingProduct,
+    fitMode = 'white',
+  } = params;
   const folderName = path.basename(folderPath);
   const rootDir = params.rootDir || path.dirname(folderPath);
   const overrides = loadExcelOverrides(rootDir);
@@ -272,8 +301,26 @@ export async function importProductFolder(params: {
     overrides.get(styleCode.toLowerCase()) ||
     overrides.get(name.toLowerCase());
 
+  const matchedTpl = excel?.templateName
+    ? allTemplates.find(
+        (t) =>
+          t.name.toLowerCase() === excel.templateName!.toLowerCase() ||
+          t.name.toLowerCase().includes(excel.templateName!.toLowerCase()),
+      )
+    : undefined;
+  const template = matchedTpl || fallbackTemplate;
+
+  const matchedShop = excel?.shopName
+    ? allShops.find(
+        (s) =>
+          s.name.toLowerCase() === excel.shopName!.toLowerCase() ||
+          s.name.toLowerCase().includes(excel.shopName!.toLowerCase()),
+      )
+    : undefined;
+  const targetShopId = matchedShop?.id ?? fallbackShopId;
+
   const { mainFiles, skuFiles, detailFiles } = collectFolderImages(folderPath);
-  const productId = `prod-${crypto.randomUUID().slice(0, 8)}`;
+  const productId = existingProduct?.id || `prod-${crypto.randomUUID().slice(0, 8)}`;
 
   const rawMain = mainFiles.map((f) => makeRawAsset(f, 'main'));
   const rawSku = skuFiles.map((f) => makeRawAsset(f, 'sku'));
@@ -284,6 +331,7 @@ export async function importProductFolder(params: {
     mainImages: rawMain,
     detailImages: rawDetail,
     skuImages: rawSku,
+    fitMode,
   });
 
   // 每个 SKU 图生成第一规格款式（若无 SKU 图，则生成 1 个默认款式并关联首张主图）
@@ -313,13 +361,14 @@ export async function importProductFolder(params: {
           },
         ];
 
-  const baseGroupPriceOverride = excel?.baseGroupPrice ?? null;
+  const baseGroupPriceOverride = excel?.baseGroupPrice ?? existingProduct?.baseGroupPrice ?? null;
   const { variants, skus } = buildSkuMatrix({
     styleCode,
     template,
     allModels,
     variants: rawVariants,
     baseGroupPriceOverride,
+    resetVariantRules: true,
   });
 
   const title =
@@ -346,15 +395,147 @@ export async function importProductFolder(params: {
     variants,
     skus,
     baseGroupPrice: baseGroupPriceOverride,
-    attributesOverride: {},
-    notes: excel?.notes || '',
+    attributesOverride: existingProduct?.attributesOverride || {},
+    notes: excel?.notes || existingProduct?.notes || '',
     imageCheckSummary: processed.summary,
-    lastTaskId: null,
+    lastTaskId: existingProduct?.lastTaskId || null,
     lastError: null,
-    pddDraftUrl: null,
-    createdAt: now,
+    pddDraftUrl: existingProduct?.pddDraftUrl || null,
+    createdAt: existingProduct?.createdAt || now,
     updatedAt: now,
   };
+}
+
+/**
+ * 重新扫描已有商品的本地源文件夹，同步新增/修改的图片与款式，同时尽量保留原有标题、价格与启停状态。
+ */
+export async function rescanProductFolder(params: {
+  product: ProductItem;
+  template: CaseTemplate | null;
+  allModels: DeviceModel[];
+  fitMode?: ImageFitMode;
+}): Promise<ProductItem> {
+  const { product, template, allModels, fitMode = 'white' } = params;
+  if (!product.sourceDir || !fs.existsSync(product.sourceDir)) {
+    throw new Error(`源文件夹不存在或已被移动：${product.sourceDir}`);
+  }
+  const { mainFiles, skuFiles, detailFiles } = collectFolderImages(product.sourceDir);
+  const existingMainByPath = new Map(
+    product.mainImages.map((m) => [path.resolve(m.originalPath).toLowerCase(), m]),
+  );
+  const existingDetailByPath = new Map(
+    product.detailImages.map((d) => [path.resolve(d.originalPath).toLowerCase(), d]),
+  );
+
+  const rawMain = mainFiles.map((f) => {
+    const old = existingMainByPath.get(path.resolve(f).toLowerCase());
+    return old ? { ...old } : makeRawAsset(f, 'main');
+  });
+  const rawDetail = detailFiles.map((f) => {
+    const old = existingDetailByPath.get(path.resolve(f).toLowerCase());
+    return old ? { ...old } : makeRawAsset(f, 'detail');
+  });
+  const rawSku = skuFiles.map((f) => makeRawAsset(f, 'sku'));
+
+  const processed = await processAllProductImages({
+    productId: product.id,
+    mainImages: rawMain,
+    detailImages: rawDetail,
+    skuImages: rawSku,
+    fitMode,
+  });
+
+  const existingVariantByName = new Map(
+    product.variants.map((v) => [v.name.trim().toLowerCase(), v]),
+  );
+  const mergedVariants: ProductVariant[] =
+    processed.skuImages.length > 0
+      ? processed.skuImages.map((img) => {
+          const old = existingVariantByName.get(img.label.trim().toLowerCase());
+          if (old) {
+            return {
+              ...old,
+              imageId: img.id,
+              imagePath: img.processedPath || img.originalPath,
+            };
+          }
+          return {
+            id: crypto.randomUUID(),
+            name: img.label,
+            code: normalizeCodeToken(img.label),
+            imageId: img.id,
+            imagePath: img.processedPath || img.originalPath,
+            priceDelta: 0,
+            enabled: true,
+          };
+        })
+      : product.variants;
+
+  const built = template
+    ? buildSkuMatrix({
+        styleCode: product.styleCode,
+        template,
+        allModels,
+        variants: mergedVariants,
+        baseGroupPriceOverride: product.baseGroupPrice,
+        existingSkus: product.skus,
+      })
+    : { variants: mergedVariants, skus: product.skus };
+
+  const isReady =
+    processed.mainImages.length > 0 &&
+    built.skus.some((s) => s.enabled) &&
+    processed.summary.errors === 0;
+
+  return {
+    ...product,
+    mainImages: processed.mainImages,
+    detailImages: processed.detailImages,
+    variants: built.variants,
+    skus: built.skus,
+    imageCheckSummary: processed.summary,
+    status:
+      product.status === 'draft_pending' && isReady ? 'ready' : product.status,
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+/**
+ * 生成标准批量补充 Excel 模板的二进制 Buffer。
+ */
+export function generateExcelTemplateBuffer(): Buffer {
+  const wb = XLSX.utils.book_new();
+  const ws = XLSX.utils.json_to_sheet([
+    {
+      文件夹名: 'KC101_奶油小熊气囊壳',
+      款号: 'KC101',
+      标题: '适用苹果16/15ProMax手机壳奶油小熊液态硅胶防摔壳',
+      拼单价: 15.8,
+      模板: '苹果全系列卡通/透明防摔壳标准模板',
+      店铺: '',
+      备注: '标题/模板/店铺留空则按导入页默认设置自动生成',
+    },
+    {
+      文件夹名: 'KC102_极简钛灰电镀支架壳',
+      款号: 'KC102',
+      标题: '',
+      拼单价: 19.9,
+      模板: '',
+      店铺: '',
+      备注: '按文件夹名或款号任一匹配即可',
+    },
+  ]);
+  ws['!cols'] = [
+    { wch: 28 },
+    { wch: 12 },
+    { wch: 48 },
+    { wch: 10 },
+    { wch: 30 },
+    { wch: 20 },
+    { wch: 34 },
+  ];
+  XLSX.utils.book_append_sheet(wb, ws, '上架商品表');
+  return XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' }) as Buffer;
 }
 
 /**
@@ -443,8 +624,8 @@ export async function generateSampleMaterials(targetRoot: string): Promise<strin
   const ws = XLSX.utils.json_to_sheet([
     {
       文件夹名: 'KC101_奶油小熊气囊壳',
-      标题: '适用苹果16Promax手机壳可爱奶油小熊iPhone15/14/13全包防摔软壳女',
-      基准价: 15.8,
+      标题: '适用苹果16/15ProMax手机壳奶油小熊防摔液态硅胶软壳',
+      拼单价: 15.8,
       备注: '主推款，支持磁吸加价',
     },
     {

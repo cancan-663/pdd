@@ -5,16 +5,23 @@ import {
   Trash2,
   Smartphone,
   Layers,
-  Check,
   Pencil,
   X,
+  CopyPlus,
+  Download,
+  Upload,
+  Search,
+  Loader2,
 } from 'lucide-react';
 import type {
   CaseTemplate,
   DeviceModel,
+  ProductItem,
   VariantPriceRule,
 } from '@shared/types';
 import { api } from '../api/client';
+import { AppCheckbox } from '../components/AppCheckbox';
+import { NumberInput } from '../components/NumberInput';
 import { useToast } from '../components/Toast';
 import { useConfirm } from '../components/ConfirmDialog';
 import {
@@ -26,6 +33,7 @@ interface Props {
   isActive: boolean;
   templates: CaseTemplate[];
   models: DeviceModel[];
+  products: ProductItem[];
   onRefresh: () => Promise<void>;
 }
 
@@ -34,6 +42,24 @@ interface AttrRow {
   key: string;
   value: string;
 }
+
+const TITLE_TOKENS = [
+  { token: '{brand}', label: '品牌词' },
+  { token: '{coreModels}', label: '热卖机型' },
+  { token: '{material}', label: '材质词' },
+  { token: '{style}', label: '风格词' },
+  { token: '{name}', label: '款式名' },
+  { token: '{styleCode}', label: '款号' },
+];
+
+const COMMON_PROMISES = [
+  '7天无理由退换',
+  '假一赔十',
+  '坏单包赔',
+  '极速退款',
+  '退货包运费',
+  '顺丰包邮',
+];
 
 function toAttrRows(attrs: Record<string, string>): AttrRow[] {
   return Object.entries(attrs).map(([key, value], idx) => ({
@@ -56,6 +82,7 @@ export function TemplatesPage({
   isActive,
   templates,
   models,
+  products,
   onRefresh,
 }: Props) {
   const toast = useToast();
@@ -66,11 +93,15 @@ export function TemplatesPage({
   const [form, setForm] = useState<CaseTemplate | null>(null);
   const [attrRows, setAttrRows] = useState<AttrRow[]>([]);
   const [saving, setSaving] = useState(false);
+  const [previewSampleId, setPreviewSampleId] = useState('__default__');
+  const [tplModelSearch, setTplModelSearch] = useState('');
+  const [modelLibSearch, setModelLibSearch] = useState('');
 
   const lastSavedSnapshotRef = useRef<string>('');
   const loadedIdRef = useRef<string>('');
+  const titleInputRef = useRef<HTMLInputElement>(null);
+  const importFileRef = useRef<HTMLInputElement>(null);
 
-  // 机型录入 / 编辑状态
   const [editingModelId, setEditingModelId] = useState<string | null>(null);
   const [modelForm, setModelForm] = useState({
     brand: '苹果',
@@ -96,12 +127,8 @@ export function TemplatesPage({
   useEffect(() => {
     const found = templates.find((t) => t.id === activeId) || templates[0];
     if (!found) return;
-    if (found.id !== activeId) {
-      setActiveId(found.id);
-    }
-    if (loadedIdRef.current !== found.id) {
-      syncFromTemplate(found);
-    }
+    if (found.id !== activeId) setActiveId(found.id);
+    if (loadedIdRef.current !== found.id) syncFromTemplate(found);
   }, [templates, activeId, syncFromTemplate]);
 
   const currentComparableSnapshot = useMemo(() => {
@@ -116,15 +143,45 @@ export function TemplatesPage({
     form && currentComparableSnapshot !== lastSavedSnapshotRef.current,
   );
 
-  const modelsByBrand = useMemo(() => {
-    const map = new Map<string, DeviceModel[]>();
+  useEffect(() => {
+    if (!isDirty) return;
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, [isDirty]);
+
+  const groupedModels = useMemo(() => {
+    const kw = tplModelSearch.trim().toLowerCase();
+    const brandMap = new Map<string, Map<string, DeviceModel[]>>();
     for (const m of models) {
-      const list = map.get(m.brand) || [];
+      if (
+        kw &&
+        !`${m.brand} ${m.series} ${m.name} ${m.code}`.toLowerCase().includes(kw)
+      ) {
+        continue;
+      }
+      if (!brandMap.has(m.brand)) brandMap.set(m.brand, new Map());
+      const seriesMap = brandMap.get(m.brand)!;
+      const list = seriesMap.get(m.series || '其他') || [];
       list.push(m);
-      map.set(m.brand, list);
+      seriesMap.set(m.series || '其他', list);
     }
-    return Array.from(map.entries());
-  }, [models]);
+    return Array.from(brandMap.entries()).map(([brand, sMap]) => ({
+      brand,
+      all: Array.from(sMap.values()).flat(),
+      series: Array.from(sMap.entries()),
+    }));
+  }, [models, tplModelSearch]);
+
+  const filteredModelLib = useMemo(() => {
+    const kw = modelLibSearch.trim().toLowerCase();
+    if (!kw) return models;
+    return models.filter((m) =>
+      `${m.brand} ${m.series} ${m.name} ${m.code}`.toLowerCase().includes(kw),
+    );
+  }, [models, modelLibSearch]);
 
   const handleSaveTemplate = useCallback(async () => {
     if (!form) return;
@@ -138,7 +195,35 @@ export function TemplatesPage({
       setActiveId(saved.id);
       syncFromTemplate(saved);
       await onRefresh();
-      toast.success(`模板「${saved.name}」已保存`);
+
+      const linkedIds = products
+        .filter(
+          (p) =>
+            p.templateId === saved.id &&
+            p.status !== 'queued' &&
+            p.status !== 'running',
+        )
+        .map((p) => p.id);
+
+      if (linkedIds.length > 0) {
+        toast.success(
+          `模板「${saved.name}」已保存，有 ${linkedIds.length} 款关联商品。`,
+          {
+            actionLabel: '一键同步重算 SKU（保留标题）',
+            onAction: async () => {
+              const res = await api.batchUpdateProducts({
+                ids: linkedIds,
+                templateId: saved.id,
+                preserveCustomTitle: true,
+              });
+              await onRefresh();
+              toast.success(`已同步重算 ${res.updatedCount} 款关联商品`);
+            },
+          },
+        );
+      } else {
+        toast.success(`模板「${saved.name}」已保存`);
+      }
     } catch (err) {
       toast.error(
         `保存模板失败：${err instanceof Error ? err.message : String(err)}`,
@@ -146,20 +231,19 @@ export function TemplatesPage({
     } finally {
       setSaving(false);
     }
-  }, [form, attrRows, syncFromTemplate, onRefresh, toast]);
+  }, [form, attrRows, syncFromTemplate, onRefresh, products, toast]);
 
-  // Ctrl+S 快捷键保存模板
   useEffect(() => {
     if (!isActive || subTab !== 'templates' || !form) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
         e.preventDefault();
-        void handleSaveTemplate();
+        if (isDirty) void handleSaveTemplate();
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [isActive, subTab, form, handleSaveTemplate]);
+  }, [isActive, subTab, form, isDirty, handleSaveTemplate]);
 
   const handleSelectTemplate = async (nextTpl: CaseTemplate) => {
     if (nextTpl.id === activeId) return;
@@ -193,14 +277,11 @@ export function TemplatesPage({
       name: '新建手机壳模板',
       categoryPath:
         base?.categoryPath || ['3C数码配件', '手机配件', '手机保护套/壳'],
-      attributes:
-        base?.attributes || { 适用手机品牌: 'Apple/苹果', 材质: 'TPU软壳' },
-      titleTemplate:
-        base?.titleTemplate ||
-        '适用{brand}{coreModels}{material}{style}{name}防摔手机壳',
+      attributes: { 适用手机品牌: 'Apple/苹果', 材质: 'TPU软壳' },
+      titleTemplate: '适用{brand}{coreModels}{material}{name}防摔手机壳',
       brandLabel: '苹果',
-      coreModelsLabel: 'iPhone16/15/14',
-      materialLabel: '防摔软壳',
+      coreModelsLabel: '16/15/14ProMax',
+      materialLabel: '液态硅胶',
       styleLabel: '潮牌',
       skuCodePattern: '{styleCode}-{variantCode}-{modelCode}',
       baseGroupPrice: 16.8,
@@ -215,7 +296,21 @@ export function TemplatesPage({
     setActiveId(created.id);
     syncFromTemplate(created);
     await onRefresh();
-    toast.success('已创建新模板');
+    toast.success('已创建空白新模板');
+  };
+
+  const handleDuplicateTemplate = async () => {
+    if (!form) return;
+    const { id: _oldId, createdAt: _c, updatedAt: _u, ...rest } = form;
+    const created = await api.saveTemplate({
+      ...rest,
+      name: `${form.name}（副本）`,
+      attributes: toAttrRecord(attrRows),
+    });
+    setActiveId(created.id);
+    syncFromTemplate(created);
+    await onRefresh();
+    toast.success(`已复制模板「${created.name}」（保留全部机型与加价规则）`);
   };
 
   const handleDeleteTemplate = async () => {
@@ -234,6 +329,26 @@ export function TemplatesPage({
     toast.success(`已删除模板「${form.name}」`);
   };
 
+  const insertTitleToken = (token: string) => {
+    if (!form) return;
+    const el = titleInputRef.current;
+    if (el) {
+      const start = el.selectionStart ?? form.titleTemplate.length;
+      const end = el.selectionEnd ?? form.titleTemplate.length;
+      const next =
+        form.titleTemplate.slice(0, start) +
+        token +
+        form.titleTemplate.slice(end);
+      setForm({ ...form, titleTemplate: next });
+      window.requestAnimationFrame(() => {
+        el.focus();
+        el.setSelectionRange(start + token.length, start + token.length);
+      });
+    } else {
+      setForm({ ...form, titleTemplate: form.titleTemplate + token });
+    }
+  };
+
   const toggleModelInTemplate = (modelId: string) => {
     if (!form) return;
     const exists = form.modelSelections.some((s) => s.modelId === modelId);
@@ -245,9 +360,9 @@ export function TemplatesPage({
     });
   };
 
-  const toggleBrandModels = (list: DeviceModel[], selectAll: boolean) => {
+  const toggleModelBatch = (list: DeviceModel[], selectAll: boolean) => {
     if (!form) return;
-    const brandIds = new Set(list.map((m) => m.id));
+    const idSet = new Set(list.map((m) => m.id));
     if (selectAll) {
       const existing = new Set(form.modelSelections.map((s) => s.modelId));
       const added = list
@@ -260,43 +375,23 @@ export function TemplatesPage({
     } else {
       setForm({
         ...form,
-        modelSelections: form.modelSelections.filter(
-          (s) => !brandIds.has(s.modelId),
-        ),
+        modelSelections: form.modelSelections.filter((s) => !idSet.has(s.modelId)),
       });
     }
   };
 
-  const updateModelOverride = (modelId: string, val: string) => {
+  const togglePromise = (p: string) => {
     if (!form) return;
+    const has = form.servicePromises.includes(p);
     setForm({
       ...form,
-      modelSelections: form.modelSelections.map((s) =>
-        s.modelId === modelId
-          ? {
-              ...s,
-              priceDeltaOverride: val === '' ? undefined : Number(val),
-            }
-          : s,
-      ),
+      servicePromises: has
+        ? form.servicePromises.filter((x) => x !== p)
+        : [...form.servicePromises, p],
     });
   };
 
-  const addAttrRow = () => {
-    setAttrRows((prev) => [
-      ...prev,
-      {
-        id: `attr-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-        key: '新属性名',
-        value: '属性值',
-      },
-    ]);
-  };
-
-  const updatePriceRule = (
-    idx: number,
-    patch: Partial<VariantPriceRule>,
-  ) => {
+  const updatePriceRule = (idx: number, patch: Partial<VariantPriceRule>) => {
     if (!form) return;
     setForm({
       ...form,
@@ -340,7 +435,7 @@ export function TemplatesPage({
   const handleDeleteModel = async (m: DeviceModel) => {
     const ok = await confirm({
       title: `删除机型「${m.name}」？`,
-      description: '删除后，已勾选中该机型的模板在下次重算时将不再生成此机型 SKU。',
+      description: '删除后，已勾选该机型的模板在下次重算时将不再生成此机型 SKU。',
       confirmLabel: '确认删除',
       cancelLabel: '取消',
       tone: 'danger',
@@ -352,23 +447,69 @@ export function TemplatesPage({
     toast.success(`已删除机型「${m.name}」`);
   };
 
-  const previewTitle = form ? renderTemplateTitlePreview(form) : '';
+  const handleExportBackup = async () => {
+    try {
+      const data = await api.exportConfigBackup();
+      const blob = new Blob([JSON.stringify(data, null, 2)], {
+        type: 'application/json',
+      });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `pdd-templates-models-${new Date().toISOString().slice(0, 10)}.json`;
+      a.click();
+      URL.revokeObjectURL(url);
+      toast.success('已导出模板与机型库配置 JSON');
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleImportBackup = async (file: File) => {
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text) as {
+        templates?: CaseTemplate[];
+        models?: DeviceModel[];
+      };
+      const res = await api.importConfigBackup(parsed);
+      loadedIdRef.current = '';
+      await onRefresh();
+      toast.success(
+        `导入完成：${res.templateCount} 个模板、${res.modelCount} 个机型`,
+      );
+    } catch (err) {
+      toast.error(`导入失败：${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
+  const sampleProduct =
+    previewSampleId === '__default__'
+      ? null
+      : products.find((p) => p.id === previewSampleId) || null;
+  const previewTitle = form
+    ? renderTemplateTitlePreview(
+        form,
+        sampleProduct?.name || '奶油小熊气囊壳',
+        sampleProduct?.styleCode || 'KC101',
+      )
+    : '';
   const previewTitleStats = calcPddTitleUnits(previewTitle);
 
   return (
     <div className="space-y-4">
-      <div className="flex items-center justify-between">
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex gap-2">
           <button
             type="button"
             onClick={() => setSubTab('templates')}
             className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-semibold transition-all ${
               subTab === 'templates'
-                ? 'bg-slate-900 text-white shadow-xs'
-                : 'bg-white border border-slate-200/80 text-slate-600 hover:bg-slate-50'
+                ? 'btn-dark'
+                : 'btn-secondary'
             }`}
           >
-            <Layers className="w-4 h-4" />
+            <Layers className="w-3.5 h-3.5" />
             手机壳上架模板 ({templates.length})
           </button>
           <button
@@ -376,27 +517,56 @@ export function TemplatesPage({
             onClick={() => setSubTab('models')}
             className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-semibold transition-all ${
               subTab === 'models'
-                ? 'bg-slate-900 text-white shadow-xs'
-                : 'bg-white border border-slate-200/80 text-slate-600 hover:bg-slate-50'
+                ? 'btn-dark'
+                : 'btn-secondary'
             }`}
           >
-            <Smartphone className="w-4 h-4" />
+            <Smartphone className="w-3.5 h-3.5" />
             通用手机机型库 ({models.length})
+          </button>
+        </div>
+
+        <div className="flex items-center gap-2">
+          <input
+            ref={importFileRef}
+            type="file"
+            accept="application/json"
+            className="hidden"
+            onChange={(e) => {
+              const f = e.target.files?.[0];
+              if (f) void handleImportBackup(f);
+              e.target.value = '';
+            }}
+          />
+          <button
+            type="button"
+            onClick={() => importFileRef.current?.click()}
+            className="btn-secondary inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium"
+          >
+            <Upload className="w-3.5 h-3.5" />
+            导入备份
+          </button>
+          <button
+            type="button"
+            onClick={() => void handleExportBackup()}
+            className="btn-secondary inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium"
+          >
+            <Download className="w-3.5 h-3.5" />
+            导出配置
           </button>
         </div>
       </div>
 
       {subTab === 'templates' && (
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-          {/* Template Sidebar */}
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
           <div className="lg:col-span-3 card-surface p-3.5 space-y-2 h-fit">
             <button
               type="button"
               onClick={() => void handleNewTemplate()}
-              className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl bg-slate-900 text-white text-xs font-medium hover:bg-slate-800 transition-colors"
+              className="btn-dark w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl text-xs font-medium"
             >
               <Plus className="w-4 h-4" />
-              新建手机壳模板
+              新建空白模板
             </button>
             <div className="space-y-1.5 pt-2">
               {templates.map((t) => (
@@ -406,20 +576,23 @@ export function TemplatesPage({
                   onClick={() => void handleSelectTemplate(t)}
                   className={`w-full text-left px-3 py-2.5 rounded-xl border text-xs transition-all ${
                     t.id === activeId
-                      ? 'bg-rose-50/80 border-rose-200 text-[#e02e24] font-semibold'
+                      ? 'bg-rose-50/80 border-rose-200 text-[#c8231a] font-semibold'
                       : 'bg-white border-slate-100 text-slate-700 hover:bg-slate-50'
                   }`}
                 >
                   <div className="truncate">{t.name}</div>
-                  <div className="text-[11px] opacity-75 mt-0.5 tabular-nums">
-                    {t.modelSelections.length} 款机型 · 基准价 ¥{t.baseGroupPrice}
+                  <div
+                    className={`text-xs mt-0.5 tabular-nums ${
+                      t.id === activeId ? 'text-rose-700/80' : 'text-slate-500'
+                    }`}
+                  >
+                    {t.modelSelections.length} 款机型 · ¥{t.baseGroupPrice}
                   </div>
                 </button>
               ))}
             </div>
           </div>
 
-          {/* Template Editor */}
           {form && (
             <div className="lg:col-span-9 card-surface p-5 space-y-5">
               <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-100">
@@ -431,13 +604,22 @@ export function TemplatesPage({
                     className="flex-1 max-w-md text-base font-semibold text-slate-900 border-b border-transparent hover:border-slate-300 focus:border-slate-900 focus:outline-none py-0.5"
                   />
                   {isDirty && (
-                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-50 text-amber-700 border border-amber-200 text-[11px] font-medium shrink-0">
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-50 text-amber-800 border border-amber-200 text-xs font-medium shrink-0">
                       <span className="w-1.5 h-1.5 rounded-full bg-amber-500" />
                       未保存
                     </span>
                   )}
                 </div>
                 <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void handleDuplicateTemplate()}
+                    className="btn-secondary inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-medium"
+                    title="复制当前模板（保留全部已选机型与加价规则）"
+                  >
+                    <CopyPlus className="w-3.5 h-3.5" />
+                    复制模板
+                  </button>
                   {templates.length > 1 && (
                     <button
                       type="button"
@@ -452,29 +634,49 @@ export function TemplatesPage({
                     type="button"
                     onClick={() => void handleSaveTemplate()}
                     disabled={saving || !isDirty}
-                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#e02e24] text-white text-xs font-semibold hover:bg-[#c8231a] disabled:opacity-45 shadow-xs transition-colors"
+                    className="btn-primary inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-semibold disabled:opacity-45"
                     title="快捷键 Ctrl+S"
                   >
-                    <Save className="w-4 h-4" />
-                    {saving ? '保存中...' : '保存模板 (Ctrl+S)'}
+                    {saving ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Save className="w-3.5 h-3.5" />
+                    )}
+                    {saving ? '保存中...' : '保存模板'}
                   </button>
                 </div>
               </div>
 
-              {/* Title & Keywords + Live Preview */}
+              {/* Title & Variable Chips + Live Preview */}
               <div className="space-y-3">
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
-                  <div className="md:col-span-2">
-                    <label className="block text-xs font-semibold text-slate-600 mb-1">
-                      自动标题拼接模板（支持 {'{brand}'} {'{coreModels}'} {'{material}'} {'{style}'} {'{name}'} {'{styleCode}'}）
-                    </label>
+                  <div className="md:col-span-2 space-y-1.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <label className="text-xs font-semibold text-slate-700">
+                        自动标题拼接模板（点击右侧变量插入光标处）
+                      </label>
+                      <div className="flex flex-wrap gap-1">
+                        {TITLE_TOKENS.map((tk) => (
+                          <button
+                            key={tk.token}
+                            type="button"
+                            onClick={() => insertTitleToken(tk.token)}
+                            className="px-2 py-0.5 rounded-md bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-medium transition-colors"
+                            title={`插入 ${tk.token}`}
+                          >
+                            + {tk.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
                     <input
+                      ref={titleInputRef}
                       type="text"
                       value={form.titleTemplate}
                       onChange={(e) =>
                         setForm({ ...form, titleTemplate: e.target.value })
                       }
-                      className="w-full px-3 py-2 rounded-xl border border-slate-300 text-sm focus:outline-none focus:ring-2 focus:ring-slate-900/15"
+                      className="input-base w-full px-3 py-2 text-sm"
                     />
                   </div>
                   <div>
@@ -487,7 +689,7 @@ export function TemplatesPage({
                       onChange={(e) =>
                         setForm({ ...form, brandLabel: e.target.value })
                       }
-                      className="w-full px-3 py-1.5 rounded-xl border border-slate-300 text-sm"
+                      className="input-base w-full px-3 py-1.5 text-sm"
                     />
                   </div>
                   <div>
@@ -500,7 +702,7 @@ export function TemplatesPage({
                       onChange={(e) =>
                         setForm({ ...form, coreModelsLabel: e.target.value })
                       }
-                      className="w-full px-3 py-1.5 rounded-xl border border-slate-300 text-sm"
+                      className="input-base w-full px-3 py-1.5 text-sm"
                     />
                   </div>
                   <div>
@@ -513,7 +715,7 @@ export function TemplatesPage({
                       onChange={(e) =>
                         setForm({ ...form, materialLabel: e.target.value })
                       }
-                      className="w-full px-3 py-1.5 rounded-xl border border-slate-300 text-sm"
+                      className="input-base w-full px-3 py-1.5 text-sm"
                     />
                   </div>
                   <div>
@@ -526,18 +728,26 @@ export function TemplatesPage({
                       onChange={(e) =>
                         setForm({ ...form, styleLabel: e.target.value })
                       }
-                      className="w-full px-3 py-1.5 rounded-xl border border-slate-300 text-sm"
+                      className="input-base w-full px-3 py-1.5 text-sm"
                     />
                   </div>
                 </div>
 
-                {/* Live Preview Box */}
                 <div className="card-inset px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
-                  <div className="min-w-0 flex-1">
-                    <span className="text-slate-500 mr-2">
-                      实时效果预览（以「KC101 奶油小熊气囊壳」为例）：
-                    </span>
-                    <span className="font-semibold text-slate-900">
+                  <div className="flex flex-wrap items-center gap-2 min-w-0 flex-1">
+                    <select
+                      value={previewSampleId}
+                      onChange={(e) => setPreviewSampleId(e.target.value)}
+                      className="select-base pl-2 py-1 text-xs"
+                    >
+                      <option value="__default__">示例：KC101 奶油小熊</option>
+                      {products.slice(0, 20).map((p) => (
+                        <option key={p.id} value={p.id}>
+                          {p.styleCode} {p.name}
+                        </option>
+                      ))}
+                    </select>
+                    <span className="font-semibold text-slate-900 break-all">
                       {previewTitle}
                     </span>
                   </div>
@@ -546,59 +756,75 @@ export function TemplatesPage({
                       previewTitleStats.isOver
                         ? 'text-rose-600 font-semibold'
                         : previewTitleStats.isNear
-                          ? 'text-amber-600'
+                          ? 'text-amber-700'
                           : 'text-emerald-700'
                     }`}
                   >
-                    等效 {previewTitleStats.units} / {previewTitleStats.maxUnits} 字符
+                    {previewTitleStats.units} / {previewTitleStats.maxUnits}（{previewTitleStats.remainingLabel}）
                   </span>
                 </div>
               </div>
 
-              {/* Price & Logistics */}
+              {/* Price, Category & Logistics */}
               <div className="grid grid-cols-2 md:grid-cols-4 gap-3 card-inset p-4">
+                <div className="col-span-2 md:col-span-4">
+                  <label className="block text-xs font-semibold text-slate-600 mb-1">
+                    拼多多类目路径（用 &gt; 分隔，自动填表时搜索最后一级）
+                  </label>
+                  <input
+                    type="text"
+                    value={form.categoryPath.join(' > ')}
+                    onChange={(e) =>
+                      setForm({
+                        ...form,
+                        categoryPath: e.target.value
+                          .split('>')
+                          .map((s) => s.trim()),
+                      })
+                    }
+                    className="input-base w-full px-3 py-1.5 text-xs"
+                  />
+                </div>
                 <div>
                   <label className="block text-xs font-semibold text-slate-600 mb-1">
                     基准拼单价 (¥)
                   </label>
-                  <input
-                    type="number"
+                  <NumberInput
+                    min={0.01}
                     step="0.1"
                     value={form.baseGroupPrice}
-                    onChange={(e) =>
-                      setForm({ ...form, baseGroupPrice: Number(e.target.value) })
+                    onChange={(val) =>
+                      setForm({ ...form, baseGroupPrice: val ?? 9.9 })
                     }
-                    className="w-full px-3 py-1.5 rounded-xl border border-slate-300 bg-white text-sm tabular-nums"
+                    className="input-base w-full px-3 py-1.5 text-sm"
                   />
                 </div>
                 <div>
                   <label className="block text-xs font-semibold text-slate-600 mb-1">
                     单买价比拼单高出 (¥)
                   </label>
-                  <input
-                    type="number"
+                  <NumberInput
+                    min={0}
                     step="0.5"
                     value={form.singlePriceMarkup}
-                    onChange={(e) =>
-                      setForm({
-                        ...form,
-                        singlePriceMarkup: Number(e.target.value),
-                      })
+                    onChange={(val) =>
+                      setForm({ ...form, singlePriceMarkup: val ?? 0 })
                     }
-                    className="w-full px-3 py-1.5 rounded-xl border border-slate-300 bg-white text-sm tabular-nums"
+                    className="input-base w-full px-3 py-1.5 text-sm"
                   />
                 </div>
                 <div>
                   <label className="block text-xs font-semibold text-slate-600 mb-1">
                     默认库存
                   </label>
-                  <input
-                    type="number"
+                  <NumberInput
+                    integer
+                    min={0}
                     value={form.defaultStock}
-                    onChange={(e) =>
-                      setForm({ ...form, defaultStock: Number(e.target.value) })
+                    onChange={(val) =>
+                      setForm({ ...form, defaultStock: val ?? 0 })
                     }
-                    className="w-full px-3 py-1.5 rounded-xl border border-slate-300 bg-white text-sm tabular-nums"
+                    className="input-base w-full px-3 py-1.5 text-sm"
                   />
                 </div>
                 <div>
@@ -611,12 +837,12 @@ export function TemplatesPage({
                     onChange={(e) =>
                       setForm({ ...form, skuCodePattern: e.target.value })
                     }
-                    className="w-full px-3 py-1.5 rounded-xl border border-slate-300 bg-white text-xs font-mono"
+                    className="input-base w-full px-3 py-1.5 text-xs font-mono"
                   />
                 </div>
                 <div className="col-span-2">
                   <label className="block text-xs font-semibold text-slate-600 mb-1">
-                    默认运费模板名
+                    模板运费模板名（若店铺已设默认则优先用店铺）
                   </label>
                   <input
                     type="text"
@@ -624,7 +850,7 @@ export function TemplatesPage({
                     onChange={(e) =>
                       setForm({ ...form, shippingTemplate: e.target.value })
                     }
-                    className="w-full px-3 py-1.5 rounded-xl border border-slate-300 bg-white text-sm"
+                    className="input-base w-full px-3 py-1.5 text-sm"
                   />
                 </div>
                 <div className="col-span-2">
@@ -637,8 +863,32 @@ export function TemplatesPage({
                     onChange={(e) =>
                       setForm({ ...form, deliveryPromise: e.target.value })
                     }
-                    className="w-full px-3 py-1.5 rounded-xl border border-slate-300 bg-white text-sm"
+                    className="input-base w-full px-3 py-1.5 text-sm"
                   />
+                </div>
+                <div className="col-span-2 md:col-span-4">
+                  <label className="block text-xs font-semibold text-slate-600 mb-1.5">
+                    服务承诺（点击切换）
+                  </label>
+                  <div className="flex flex-wrap gap-1.5">
+                    {COMMON_PROMISES.map((p) => {
+                      const active = form.servicePromises.includes(p);
+                      return (
+                        <button
+                          key={p}
+                          type="button"
+                          onClick={() => togglePromise(p)}
+                          className={`px-2.5 py-1 rounded-lg text-xs font-medium border transition-colors ${
+                            active
+                              ? 'bg-slate-900 text-white border-slate-900'
+                              : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
+                          }`}
+                        >
+                          {p}
+                        </button>
+                      );
+                    })}
+                  </div>
                 </div>
               </div>
 
@@ -659,7 +909,7 @@ export function TemplatesPage({
                         ],
                       })
                     }
-                    className="text-xs text-sky-600 hover:underline font-medium"
+                    className="text-xs text-sky-700 hover:underline font-medium"
                   >
                     + 新增规则
                   </button>
@@ -674,21 +924,18 @@ export function TemplatesPage({
                         onChange={(e) =>
                           updatePriceRule(idx, { keyword: e.target.value })
                         }
-                        className="px-3 py-1.5 rounded-lg border border-slate-300 text-xs w-40"
+                        className="input-base px-3 py-1.5 text-xs w-40"
                       />
-                      <span className="text-xs text-slate-500">加价 ¥</span>
-                      <input
-                        type="number"
+                      <span className="text-xs text-slate-600">加价 ¥</span>
+                      <NumberInput
                         step="0.5"
                         value={rule.priceDelta}
-                        onChange={(e) =>
-                          updatePriceRule(idx, {
-                            priceDelta: Number(e.target.value),
-                          })
+                        onChange={(val) =>
+                          updatePriceRule(idx, { priceDelta: val ?? 0 })
                         }
-                        className="px-2.5 py-1.5 rounded-lg border border-slate-300 text-xs w-24 tabular-nums"
+                        className="input-base px-2.5 py-1.5 text-xs w-24"
                       />
-                      <span className="text-xs text-slate-500">编码后缀</span>
+                      <span className="text-xs text-slate-600">编码后缀</span>
                       <input
                         type="text"
                         placeholder="如 MAG"
@@ -696,7 +943,7 @@ export function TemplatesPage({
                         onChange={(e) =>
                           updatePriceRule(idx, { codeSuffix: e.target.value })
                         }
-                        className="px-2.5 py-1.5 rounded-lg border border-slate-300 text-xs w-24 font-mono"
+                        className="input-base px-2.5 py-1.5 text-xs w-24 font-mono"
                       />
                       <button
                         type="button"
@@ -708,7 +955,7 @@ export function TemplatesPage({
                             ),
                           })
                         }
-                        className="text-xs text-rose-500 hover:underline"
+                        className="text-xs text-rose-600 hover:underline"
                       >
                         删除
                       </button>
@@ -717,7 +964,7 @@ export function TemplatesPage({
                 </div>
               </div>
 
-              {/* Attributes (fixed key bug!) */}
+              {/* Attributes */}
               <div>
                 <div className="flex items-center justify-between mb-2">
                   <h3 className="text-xs font-semibold text-slate-800">
@@ -725,8 +972,17 @@ export function TemplatesPage({
                   </h3>
                   <button
                     type="button"
-                    onClick={addAttrRow}
-                    className="text-xs text-sky-600 hover:underline font-medium"
+                    onClick={() =>
+                      setAttrRows((prev) => [
+                        ...prev,
+                        {
+                          id: `attr-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                          key: '',
+                          value: '',
+                        },
+                      ])
+                    }
+                    className="text-xs text-sky-700 hover:underline font-medium"
                   >
                     + 添加属性
                   </button>
@@ -745,7 +1001,7 @@ export function TemplatesPage({
                             ),
                           )
                         }
-                        className="px-2.5 py-1.5 rounded-lg border border-slate-300 text-xs w-36 bg-slate-50 font-medium"
+                        className="input-base px-2.5 py-1.5 text-xs w-36 bg-slate-50 font-medium"
                       />
                       <input
                         type="text"
@@ -760,7 +1016,7 @@ export function TemplatesPage({
                             ),
                           )
                         }
-                        className="px-2.5 py-1.5 rounded-lg border border-slate-300 text-xs flex-1"
+                        className="input-base px-2.5 py-1.5 text-xs flex-1"
                       />
                       <button
                         type="button"
@@ -779,93 +1035,135 @@ export function TemplatesPage({
                 </div>
               </div>
 
-              {/* Applicable Device Models */}
-              <div>
-                <h3 className="text-xs font-semibold text-slate-800 mb-2 tabular-nums">
-                  勾选本模板包含的适用机型（已选 {form.modelSelections.length} 项，右侧可设单独加价覆盖）
-                </h3>
-                <div className="space-y-3">
-                  {modelsByBrand.map(([brand, list]) => {
-                    const selectedInBrand = list.filter((m) =>
-                      form.modelSelections.some((s) => s.modelId === m.id),
-                    ).length;
-                    return (
-                      <div key={brand} className="card-inset p-3">
-                        <div className="flex items-center justify-between mb-2">
-                          <div className="text-xs font-bold text-slate-700 tabular-nums">
-                            {brand}（{selectedInBrand}/{list.length}）
-                          </div>
-                          <div className="flex items-center gap-2 text-[11px]">
-                            <button
-                              type="button"
-                              onClick={() => toggleBrandModels(list, true)}
-                              className="text-sky-600 hover:underline font-medium"
-                            >
-                              全选{brand}
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => toggleBrandModels(list, false)}
-                              className="text-slate-500 hover:underline"
-                            >
-                              清空
-                            </button>
-                          </div>
+              {/* Applicable Device Models (grouped by brand -> series) */}
+              <div className="space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h3 className="text-xs font-semibold text-slate-800 tabular-nums">
+                    勾选本模板包含的适用机型（已选 {form.modelSelections.length} 项，右侧可设单独加价）
+                  </h3>
+                  <div className="relative">
+                    <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <input
+                      type="text"
+                      placeholder="搜索品牌 / 系列 / 机型..."
+                      value={tplModelSearch}
+                      onChange={(e) => setTplModelSearch(e.target.value)}
+                      className="input-base pl-8 pr-3 py-1 text-xs w-52"
+                    />
+                  </div>
+                </div>
+
+                {groupedModels.map(({ brand, all, series }) => {
+                  const selectedInBrand = all.filter((m) =>
+                    form.modelSelections.some((s) => s.modelId === m.id),
+                  ).length;
+                  return (
+                    <div key={brand} className="card-inset p-3.5 space-y-3">
+                      <div className="flex items-center justify-between">
+                        <div className="text-xs font-bold text-slate-800 tabular-nums">
+                          {brand}（{selectedInBrand}/{all.length}）
                         </div>
-                        <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-2">
-                          {list.map((m) => {
-                            const sel = form.modelSelections.find(
-                              (s) => s.modelId === m.id,
-                            );
-                            const checked = Boolean(sel);
-                            return (
-                              <div
-                                key={m.id}
-                                className={`flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg border text-xs transition-colors ${
-                                  checked
-                                    ? 'bg-white border-rose-300 shadow-2xs'
-                                    : 'bg-slate-100/70 border-slate-200 text-slate-500'
-                                }`}
-                              >
-                                <button
-                                  type="button"
-                                  onClick={() => toggleModelInTemplate(m.id)}
-                                  className="flex items-center gap-1.5 text-left truncate flex-1"
-                                >
-                                  <span
-                                    className={`w-4 h-4 rounded flex items-center justify-center border shrink-0 ${
-                                      checked
-                                        ? 'bg-[#e02e24] border-[#e02e24] text-white'
-                                        : 'border-slate-300 bg-white'
-                                    }`}
-                                  >
-                                    {checked && <Check className="w-3 h-3" />}
-                                  </span>
-                                  <span className="truncate font-medium">
-                                    {m.name}
-                                  </span>
-                                </button>
-                                {checked && (
-                                  <input
-                                    type="number"
-                                    step="0.5"
-                                    placeholder={`+${m.priceDelta}`}
-                                    value={sel?.priceDeltaOverride ?? ''}
-                                    onChange={(e) =>
-                                      updateModelOverride(m.id, e.target.value)
-                                    }
-                                    title="本模板单独加价覆盖"
-                                    className="w-14 px-1.5 py-0.5 border border-slate-200 rounded text-[11px] text-right tabular-nums"
-                                  />
-                                )}
-                              </div>
-                            );
-                          })}
+                        <div className="flex items-center gap-3 text-xs">
+                          <button
+                            type="button"
+                            onClick={() => toggleModelBatch(all, true)}
+                            className="text-sky-700 hover:underline font-medium"
+                          >
+                            全选{brand}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => toggleModelBatch(all, false)}
+                            className="text-slate-600 hover:underline"
+                          >
+                            清空
+                          </button>
                         </div>
                       </div>
-                    );
-                  })}
-                </div>
+
+                      {series.map(([seriesName, list]) => {
+                        const allSeriesSelected = list.every((m) =>
+                          form.modelSelections.some((s) => s.modelId === m.id),
+                        );
+                        return (
+                          <div key={seriesName} className="space-y-1.5">
+                            <div className="flex items-center justify-between text-xs text-slate-600">
+                              <span className="font-medium">{seriesName}</span>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  toggleModelBatch(list, !allSeriesSelected)
+                                }
+                                className="text-slate-500 hover:text-slate-900 underline"
+                              >
+                                {allSeriesSelected ? '取消本系列' : '全选本系列'}
+                              </button>
+                            </div>
+                            <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-2">
+                              {list.map((m) => {
+                                const sel = form.modelSelections.find(
+                                  (s) => s.modelId === m.id,
+                                );
+                                const checked = Boolean(sel);
+                                return (
+                                  <div
+                                    key={m.id}
+                                    onClick={() => toggleModelInTemplate(m.id)}
+                                    className={`flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg border text-xs cursor-pointer transition-colors ${
+                                      checked
+                                        ? 'bg-white border-rose-300'
+                                        : 'bg-white/50 border-slate-200 text-slate-600 hover:bg-white'
+                                    }`}
+                                  >
+                                    <div className="flex items-center gap-2 truncate flex-1">
+                                      <AppCheckbox
+                                        size="sm"
+                                        checked={checked}
+                                        onChange={() => toggleModelInTemplate(m.id)}
+                                      />
+                                      <span className="truncate font-medium">
+                                        {m.name}
+                                      </span>
+                                    </div>
+                                    {checked && (
+                                      <div onClick={(e) => e.stopPropagation()}>
+                                        <NumberInput
+                                          allowEmpty
+                                          step="0.5"
+                                          placeholder={`+${m.priceDelta}`}
+                                          value={sel?.priceDeltaOverride ?? null}
+                                          onChange={(val) =>
+                                            setForm({
+                                              ...form,
+                                              modelSelections:
+                                                form.modelSelections.map((s) =>
+                                                  s.modelId === m.id
+                                                    ? {
+                                                        ...s,
+                                                        priceDeltaOverride:
+                                                          val === null
+                                                            ? undefined
+                                                            : val,
+                                                      }
+                                                    : s,
+                                                ),
+                                            })
+                                          }
+                                          title="本模板单独加价覆盖 (¥)"
+                                          className="w-14 px-1.5 py-0.5 border border-slate-200 rounded text-xs text-right"
+                                        />
+                                      </div>
+                                    )}
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  );
+                })}
               </div>
             </div>
           )}
@@ -876,7 +1174,7 @@ export function TemplatesPage({
         <div className="card-surface p-5 space-y-4">
           <div className="flex flex-wrap items-end gap-2.5 card-inset p-4">
             <div>
-              <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+              <label className="block text-xs font-semibold text-slate-600 mb-1">
                 品牌
               </label>
               <input
@@ -885,11 +1183,11 @@ export function TemplatesPage({
                 onChange={(e) =>
                   setModelForm({ ...modelForm, brand: e.target.value })
                 }
-                className="px-3 py-1.5 rounded-lg border border-slate-300 text-xs w-24 bg-white"
+                className="input-base px-3 py-1.5 text-xs w-24"
               />
             </div>
             <div>
-              <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+              <label className="block text-xs font-semibold text-slate-600 mb-1">
                 系列
               </label>
               <input
@@ -898,11 +1196,11 @@ export function TemplatesPage({
                 onChange={(e) =>
                   setModelForm({ ...modelForm, series: e.target.value })
                 }
-                className="px-3 py-1.5 rounded-lg border border-slate-300 text-xs w-36 bg-white"
+                className="input-base px-3 py-1.5 text-xs w-36"
               />
             </div>
             <div>
-              <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+              <label className="block text-xs font-semibold text-slate-600 mb-1">
                 机型规格名
               </label>
               <input
@@ -912,11 +1210,11 @@ export function TemplatesPage({
                 onChange={(e) =>
                   setModelForm({ ...modelForm, name: e.target.value })
                 }
-                className="px-3 py-1.5 rounded-lg border border-slate-300 text-xs w-44 bg-white"
+                className="input-base px-3 py-1.5 text-xs w-44"
               />
             </div>
             <div>
-              <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+              <label className="block text-xs font-semibold text-slate-600 mb-1">
                 编码简码
               </label>
               <input
@@ -926,35 +1224,45 @@ export function TemplatesPage({
                 onChange={(e) =>
                   setModelForm({ ...modelForm, code: e.target.value })
                 }
-                className="px-3 py-1.5 rounded-lg border border-slate-300 text-xs w-28 font-mono bg-white"
+                className="input-base px-3 py-1.5 text-xs w-28 font-mono"
               />
             </div>
             <div>
-              <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+              <label className="block text-xs font-semibold text-slate-600 mb-1">
                 默认加价(¥)
               </label>
-              <input
-                type="number"
+              <NumberInput
                 step="0.5"
                 value={modelForm.priceDelta}
-                onChange={(e) =>
-                  setModelForm({
-                    ...modelForm,
-                    priceDelta: Number(e.target.value),
-                  })
+                onChange={(val) =>
+                  setModelForm({ ...modelForm, priceDelta: val ?? 0 })
                 }
-                className="px-3 py-1.5 rounded-lg border border-slate-300 text-xs w-24 bg-white tabular-nums"
+                className="input-base px-3 py-1.5 text-xs w-24"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-slate-600 mb-1">
+                排序值
+              </label>
+              <NumberInput
+                integer
+                value={modelForm.sortOrder}
+                onChange={(val) =>
+                  setModelForm({ ...modelForm, sortOrder: val ?? 100 })
+                }
+                className="input-base px-3 py-1.5 text-xs w-20"
+                title="数值越小越靠前"
               />
             </div>
             <button
               type="button"
               onClick={() => void handleSaveModel()}
-              className="inline-flex items-center gap-1 px-4 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-medium hover:bg-slate-800"
+              className="btn-dark inline-flex items-center gap-1 px-4 py-1.5 rounded-xl text-xs font-medium"
             >
               {editingModelId ? (
                 <>
                   <Save className="w-3.5 h-3.5" />
-                  保存机型修改
+                  保存修改
                 </>
               ) : (
                 <>
@@ -977,18 +1285,35 @@ export function TemplatesPage({
                     sortOrder: 100,
                   });
                 }}
-                className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-xs text-slate-600 hover:bg-slate-50"
+                className="btn-secondary inline-flex items-center gap-1 px-3 py-1.5 rounded-xl text-xs"
               >
                 <X className="w-3.5 h-3.5" />
-                取消编辑
+                取消
               </button>
             )}
           </div>
 
-          <div className="overflow-x-auto">
+          <div className="flex items-center justify-between gap-2">
+            <div className="text-xs text-slate-600 tabular-nums">
+              共 {filteredModelLib.length} 个机型（按排序值升序）
+            </div>
+            <div className="relative">
+              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="text"
+                placeholder="筛选品牌 / 机型 / 简码..."
+                value={modelLibSearch}
+                onChange={(e) => setModelLibSearch(e.target.value)}
+                className="input-base pl-8 pr-3 py-1.5 text-xs w-56"
+              />
+            </div>
+          </div>
+
+          <div className="overflow-x-auto border border-slate-200 rounded-xl">
             <table className="w-full text-left border-collapse text-xs">
-              <thead className="bg-slate-50 border-b border-slate-200/80 text-slate-500">
+              <thead className="bg-slate-50 border-b border-slate-200/80 text-slate-600 font-semibold">
                 <tr>
+                  <th className="py-2.5 px-3 w-16">排序</th>
                   <th className="py-2.5 px-3">品牌</th>
                   <th className="py-2.5 px-3">系列</th>
                   <th className="py-2.5 px-3">机型规格名称</th>
@@ -998,15 +1323,18 @@ export function TemplatesPage({
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {models.map((m) => (
+                {filteredModelLib.map((m) => (
                   <tr
                     key={m.id}
                     className={
                       editingModelId === m.id ? 'bg-amber-50/40' : 'hover:bg-slate-50'
                     }
                   >
-                    <td className="py-2.5 px-3 font-medium">{m.brand}</td>
-                    <td className="py-2.5 px-3 text-slate-500">{m.series}</td>
+                    <td className="py-2.5 px-3 font-mono text-slate-500 tabular-nums">
+                      {m.sortOrder}
+                    </td>
+                    <td className="py-2.5 px-3 font-medium text-slate-800">{m.brand}</td>
+                    <td className="py-2.5 px-3 text-slate-600">{m.series}</td>
                     <td className="py-2.5 px-3 font-semibold text-slate-900">
                       {m.name}
                     </td>
@@ -1014,7 +1342,11 @@ export function TemplatesPage({
                       {m.code}
                     </td>
                     <td className="py-2.5 px-3 tabular-nums">
-                      {m.priceDelta > 0 ? `+¥${m.priceDelta}` : '¥0'}
+                      {m.priceDelta > 0
+                        ? `+¥${m.priceDelta}`
+                        : m.priceDelta < 0
+                          ? `-¥${Math.abs(m.priceDelta)}`
+                          : '¥0'}
                     </td>
                     <td className="py-2.5 px-3 text-right space-x-3">
                       <button
@@ -1030,7 +1362,7 @@ export function TemplatesPage({
                             sortOrder: m.sortOrder,
                           });
                         }}
-                        className="inline-flex items-center gap-1 text-slate-600 hover:text-slate-900"
+                        className="inline-flex items-center gap-1 text-slate-600 hover:text-slate-900 font-medium"
                       >
                         <Pencil className="w-3 h-3" />
                         编辑
@@ -1038,7 +1370,7 @@ export function TemplatesPage({
                       <button
                         type="button"
                         onClick={() => void handleDeleteModel(m)}
-                        className="text-rose-500 hover:underline"
+                        className="text-rose-600 hover:underline font-medium"
                       >
                         删除
                       </button>

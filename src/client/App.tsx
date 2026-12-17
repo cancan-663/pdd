@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   LayoutDashboard,
   FolderUp,
@@ -10,9 +10,11 @@ import {
   AlertTriangle,
   Play,
   PauseCircle,
-  ShieldCheck,
-  Radio,
   RotateCcw,
+  Bell,
+  BellOff,
+  Keyboard,
+  X,
 } from 'lucide-react';
 import type {
   CaseTemplate,
@@ -34,6 +36,17 @@ import { useToast } from './components/Toast';
 
 type NavKey = 'workbench' | 'import' | 'templates' | 'shops';
 
+const SHORTCUTS = [
+  { keys: '/', desc: '聚焦工作台搜索框' },
+  { keys: '↑ / ↓', desc: '上下移动选中商品行' },
+  { keys: 'Space', desc: '勾选 / 取消勾选当前行' },
+  { keys: 'Enter', desc: '打开当前行详情 / SKU 表跳下一行' },
+  { keys: '← / →', desc: '专注审款中切换上一款 / 下一款' },
+  { keys: 'Ctrl + S', desc: '保存当前商品或模板修改' },
+  { keys: 'Ctrl + Enter', desc: '专注审款中保存并推入草稿箱' },
+  { keys: 'Esc', desc: '关闭弹窗 / 抽屉 / 清空搜索' },
+];
+
 export function App() {
   const toast = useToast();
   const [nav, setNav] = useState<NavKey>('workbench');
@@ -47,6 +60,16 @@ export function App() {
   const [selectedShopId, setSelectedShopId] = useState('');
   const [headless, setHeadless] = useState(false);
   const [detailProduct, setDetailProduct] = useState<ProductItem | null>(null);
+  const [dockVisible, setDockVisible] = useState(false);
+  const [demoNoticeDismissed, setDemoNoticeDismissed] = useState(false);
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const [notifyEnabled, setNotifyEnabled] = useState(() => {
+    try {
+      return localStorage.getItem('pdd_lister_notify') === '1';
+    } catch {
+      return false;
+    }
+  });
 
   const loadAll = useCallback(async () => {
     const [p, t, m, s, q, sel] = await Promise.all([
@@ -65,10 +88,11 @@ export function App() {
     setTasks(q.tasks);
     setSelectors(sel);
     setHeadless(q.state.defaultHeadless);
-    setSelectedShopId((prev) => prev || s[0]?.id || '');
+    setSelectedShopId((prev) =>
+      prev && s.some((shop) => shop.id === prev) ? prev : s[0]?.id || '',
+    );
   }, []);
 
-  // 轻量轮询：队列激活时只刷新任务、队列态与商品态，避免无谓重拉模板与机型库
   const pollActiveState = useCallback(async () => {
     const [q, p] = await Promise.all([api.getQueue(), api.listProducts()]);
     setQueueState(q.state);
@@ -84,19 +108,64 @@ export function App() {
     });
   }, [loadAll, toast]);
 
-  useEffect(() => {
-    const hasActive =
-      (queueState?.runningShopIds.length || 0) > 0 ||
-      tasks.some((t) => t.status === 'queued' || t.status === 'running');
-    if (!hasActive) return;
+  // 用稳定布尔值控制轮询，避免每次刷新对象引用时重建定时器
+  const hasActiveQueue =
+    (queueState?.runningShopIds.length || 0) > 0 ||
+    tasks.some((t) => t.status === 'queued' || t.status === 'running');
 
-    const timer = setInterval(() => {
+  useEffect(() => {
+    if (!hasActiveQueue) return;
+    const timer = window.setInterval(() => {
       void pollActiveState();
     }, 2000);
-    return () => clearInterval(timer);
-  }, [queueState, tasks, pollActiveState]);
+    return () => window.clearInterval(timer);
+  }, [hasActiveQueue, pollActiveState]);
 
-  // 保持已打开抽屉上的最新服务端状态（不覆盖用户的表单草稿，由抽屉内部按 product.id 与时间戳精准同步）
+  // 队列完成或触发安全验证时发送可选桌面通知
+  const prevActiveRef = useRef(false);
+  const notifiedAuthIdsRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    const sendDesktopNote = (title: string, body: string) => {
+      if (
+        !notifyEnabled ||
+        typeof Notification === 'undefined' ||
+        Notification.permission !== 'granted'
+      ) {
+        return;
+      }
+      try {
+        new Notification(title, { body });
+      } catch {
+        // 忽略受限环境通知异常
+      }
+    };
+
+    const pausedTasks = tasks.filter((t) => t.status === 'paused_auth');
+    for (const pt of pausedTasks) {
+      if (!notifiedAuthIdsRef.current.has(pt.id)) {
+        notifiedAuthIdsRef.current.add(pt.id);
+        sendDesktopNote(
+          `需要人工验证：${pt.shopName}`,
+          `${pt.styleCode} 触发登录或滑块验证，请切换到浏览器完成操作。`,
+        );
+      }
+    }
+
+    if (prevActiveRef.current && !hasActiveQueue) {
+      sendDesktopNote('草稿箱推送队列已完成', '可切回工作台核实草稿箱入库结果。');
+    }
+    prevActiveRef.current = hasActiveQueue;
+  }, [hasActiveQueue, tasks, notifyEnabled]);
+
+  useEffect(() => {
+    if (!shortcutsOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setShortcutsOpen(false);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [shortcutsOpen]);
+
   const liveDetailProduct = detailProduct
     ? products.find((p) => p.id === detailProduct.id) || detailProduct
     : null;
@@ -111,7 +180,33 @@ export function App() {
     (s) => !tasks.some((t) => t.shopId === s.id && t.status === 'paused_auth'),
   );
 
+  // 未加载完 selectors 前不渲染环境标签，避免瞬间误闪“真实后台”
+  const envLoaded = selectors !== null;
   const isMockMode = Boolean(selectors?.publishUrl.includes('/mock-pdd/'));
+
+  const handleToggleNotify = async () => {
+    if (notifyEnabled) {
+      setNotifyEnabled(false);
+      localStorage.setItem('pdd_lister_notify', '0');
+      toast.info('已关闭桌面提醒');
+      return;
+    }
+    if (typeof Notification === 'undefined') {
+      toast.warning('当前浏览器不支持桌面通知');
+      return;
+    }
+    const perm =
+      Notification.permission === 'granted'
+        ? 'granted'
+        : await Notification.requestPermission();
+    if (perm === 'granted') {
+      setNotifyEnabled(true);
+      localStorage.setItem('pdd_lister_notify', '1');
+      toast.success('已开启桌面提醒：遇到验证码或批量完成时将弹窗提示');
+    } else {
+      toast.warning('浏览器拒绝了通知权限，请在地址栏左侧允许通知');
+    }
+  };
 
   const handleToggleHeadless = async () => {
     const next = !headless;
@@ -130,14 +225,20 @@ export function App() {
     }
   };
 
-  const handlePushSingle = async (item: ProductItem, shopId: string) => {
+  const handlePushSingle = async (
+    item: ProductItem,
+    shopId: string,
+    options?: { closeDrawer?: boolean },
+  ) => {
     try {
       await api.enqueueProducts({
         productIds: [item.id],
         shopId,
         headless,
       });
-      setDetailProduct(null);
+      if (options?.closeDrawer) {
+        setDetailProduct(null);
+      }
       await pollActiveState();
       const targetShop = shops.find((s) => s.id === shopId);
       toast.success(
@@ -148,6 +249,28 @@ export function App() {
         `推入草稿箱失败：${err instanceof Error ? err.message : String(err)}`,
       );
       throw err;
+    }
+  };
+
+  const handleOpenDraft = async (shopId?: string | null, url?: string | null) => {
+    const targetUrl = url || selectors?.goodsListUrl || 'https://mms.pinduoduo.com/goods/goods_list';
+    if (IS_DEMO_MODE) {
+      toast.info(`演示模式草稿链接：${targetUrl}`);
+      return;
+    }
+    const sid = shopId || selectedShopId || shops[0]?.id;
+    if (!sid) {
+      window.open(targetUrl, '_blank', 'noreferrer');
+      return;
+    }
+    try {
+      await api.openShopUrl(sid, targetUrl);
+      const shopName = shops.find((s) => s.id === sid)?.name || '对应店铺';
+      toast.info(`已在「${shopName}」独立浏览器中打开页面`);
+    } catch (err) {
+      toast.error(
+        `打开店铺页面失败：${err instanceof Error ? err.message : String(err)}`,
+      );
     }
   };
 
@@ -164,28 +287,32 @@ export function App() {
   const runningOrQueuedCount = tasks.filter(
     (t) => t.status === 'running' || t.status === 'queued',
   ).length;
+  const savedCount = products.filter((p) => p.status === 'draft_saved').length;
+  const savedPct = products.length
+    ? Math.round((savedCount / products.length) * 100)
+    : 0;
 
   return (
-    <div className="min-h-screen flex bg-[#F4F5F7] text-slate-900">
-      {/* Studio Sidebar */}
-      <aside className="w-60 bg-[#F8F9FB] border-r border-slate-200/80 flex flex-col shrink-0">
-        <div className="px-4 py-4 border-b border-slate-200/70">
+    <div className="h-screen w-screen overflow-hidden flex bg-[#ECEEF1] text-slate-900">
+      {/* Fixed Studio Sidebar (transparent tray, never scrolls out of view) */}
+      <aside className="w-[232px] shrink-0 flex flex-col select-none">
+        <div className="px-4 pt-5 pb-4">
           <div className="flex items-center gap-2.5">
-            <div className="w-8 h-8 rounded-xl bg-gradient-to-br from-[#ef443a] to-[#c8231a] flex items-center justify-center text-white shadow-[0_2px_8px_rgba(224,46,36,0.28)]">
+            <div className="w-8 h-8 rounded-xl bg-gradient-to-br from-[#ef443a] to-[#c8231a] flex items-center justify-center text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.28),0_3px_10px_-2px_rgba(224,46,36,0.42)]">
               <Smartphone className="w-4 h-4" />
             </div>
             <div className="min-w-0">
               <div className="font-bold text-sm text-slate-900 leading-tight truncate">
                 拼多多手机壳上架
               </div>
-              <div className="text-[11px] text-slate-500 mt-0.5">
+              <div className="text-xs text-slate-500 mt-0.5">
                 一键草稿箱工作台
               </div>
             </div>
           </div>
         </div>
 
-        <nav className="flex-1 p-3 space-y-1">
+        <nav className="flex-1 px-3 space-y-1 overflow-y-auto">
           <NavBtn
             active={nav === 'workbench'}
             onClick={() => setNav('workbench')}
@@ -216,85 +343,78 @@ export function App() {
           />
         </nav>
 
-        <div className="p-3.5 border-t border-slate-200/70 space-y-2.5">
+        <div className="p-3 space-y-2.5">
+          {products.length > 0 && (
+            <div className="px-3 py-2.5 rounded-xl bg-white/70 border border-slate-900/[0.06] space-y-1.5">
+              <div className="flex items-center justify-between text-xs">
+                <span className="text-slate-600 font-medium">已入草稿进度</span>
+                <span className="font-semibold text-slate-800 tabular-nums">
+                  {savedCount} / {products.length}
+                </span>
+              </div>
+              <div className="h-1.5 rounded-full bg-slate-200/80 overflow-hidden">
+                <div
+                  className="h-full rounded-full bg-emerald-500 transition-all duration-500"
+                  style={{ width: `${savedPct}%` }}
+                />
+              </div>
+            </div>
+          )}
+
           <button
             type="button"
-            onClick={() => setNav('shops')}
-            className={`w-full text-left p-2.5 rounded-xl border transition-colors ${
-              isMockMode
-                ? 'bg-amber-50/80 border-amber-200/80 hover:bg-amber-50'
-                : 'bg-emerald-50/70 border-emerald-200/80 hover:bg-emerald-50'
-            }`}
+            onClick={() => setShortcutsOpen(true)}
+            className="w-full px-3 py-2 rounded-xl text-xs text-slate-600 hover:text-slate-900 hover:bg-white/65 border border-transparent hover:border-slate-900/[0.06] flex items-center justify-between transition-all"
           >
-            <div className="flex items-center justify-between text-[11px]">
-              <span className="text-slate-600 font-medium">目标发布环境</span>
-              <span
-                className={`font-semibold inline-flex items-center gap-1 ${
-                  isMockMode ? 'text-amber-700' : 'text-emerald-700'
-                }`}
-              >
-                {isMockMode ? (
-                  <>
-                    <ShieldCheck className="w-3 h-3" />
-                    演练沙盒
-                  </>
-                ) : (
-                  <>
-                    <Radio className="w-3 h-3" />
-                    真实后台
-                  </>
-                )}
-              </span>
-            </div>
-            <div className="text-[10px] text-slate-500 mt-1 leading-snug">
-              {isMockMode
-                ? '安全本地仿真模式，可放心测试全流程'
-                : '将操作真实拼多多店铺草稿箱'}
-            </div>
+            <span className="inline-flex items-center gap-2 font-medium">
+              <Keyboard className="w-3.5 h-3.5 text-slate-500" />
+              快捷键一览
+            </span>
+            <kbd className="px-1.5 py-0.5 rounded bg-white/90 border border-slate-200 font-mono text-[11px] text-slate-600">
+              /
+            </kbd>
           </button>
-
-          <div className="px-2 py-1.5 rounded-lg bg-slate-200/50 text-[10px] text-slate-500 flex items-center justify-between">
-            <span>快捷键</span>
-            <span className="font-mono text-slate-600">/ 搜索 · Esc 关闭</span>
-          </div>
         </div>
       </aside>
 
-      {/* Main Content */}
-      <div className="flex-1 flex flex-col min-w-0">
-        {/* Sticky Translucent Topbar */}
-        <header
-          className={`sticky top-0 z-20 h-14 bg-white/85 backdrop-blur-md border-b border-slate-200/80 px-6 flex items-center justify-between gap-4 shrink-0 ${
-            isMockMode ? 'border-t-2 border-t-amber-400' : 'border-t-2 border-t-emerald-500'
-          }`}
-        >
+      {/* Elevated Main Workspace Pane */}
+      <div className="flex-1 flex flex-col min-w-0 bg-[#F5F6F8] lg:my-2 lg:mr-2 lg:rounded-2xl lg:ring-1 lg:ring-slate-900/[0.07] lg:shadow-[0_2px_10px_-2px_rgba(15,23,42,0.06)] overflow-hidden">
+        {/* Topbar */}
+        <header className="h-14 bg-white/90 backdrop-blur-md border-b border-slate-900/[0.06] px-6 flex items-center justify-between gap-4 shrink-0">
           <div className="flex items-center gap-3 min-w-0">
-            <h1 className="text-sm font-semibold text-slate-900 truncate">
+            <h1 className="text-[15px] font-semibold text-slate-900 truncate tracking-[-0.01em]">
               {nav === 'workbench' && '手机壳上架工作台'}
-              {nav === 'import' && '本地素材扫描与合规导入'}
+              {nav === 'import' && '素材扫描与合规导入'}
               {nav === 'templates' && '类目模板与手机机型库'}
-              {nav === 'shops' && '多店铺管理、推流日志与页面校准'}
+              {nav === 'shops' && '多店铺与执行日志'}
             </h1>
-            <button
-              type="button"
-              onClick={() => setNav('shops')}
-              className={`hidden sm:inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-medium border transition-colors ${
-                isMockMode
-                  ? 'bg-amber-50 text-amber-800 border-amber-200 hover:bg-amber-100/70'
-                  : 'bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100/70'
-              }`}
-              title="点击前往切换真实拼多多后台或本地仿真演练页"
-            >
-              <span
-                className={`w-1.5 h-1.5 rounded-full ${
-                  isMockMode ? 'bg-amber-500' : 'bg-emerald-500'
+            {envLoaded && (
+              <button
+                type="button"
+                onClick={() => setNav('shops')}
+                className={`hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium border transition-colors ${
+                  isMockMode
+                    ? 'bg-amber-50 text-amber-800 border-amber-200/90 hover:bg-amber-100/70'
+                    : 'bg-rose-50 text-[#c8231a] border-rose-200/90 hover:bg-rose-100/70'
                 }`}
-              />
-              {isMockMode ? '本地仿真演练模式' : '真实拼多多商家后台'}
-            </button>
+                title="点击前往切换真实拼多多后台或本地演练沙盒"
+              >
+                <span className="relative flex h-1.5 w-1.5">
+                  {!isMockMode && (
+                    <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-[#e02e24] opacity-60" />
+                  )}
+                  <span
+                    className={`relative inline-flex rounded-full h-1.5 w-1.5 ${
+                      isMockMode ? 'bg-amber-500' : 'bg-[#e02e24]'
+                    }`}
+                  />
+                </span>
+                {isMockMode ? '演练沙盒' : '真实拼多多后台'}
+              </button>
+            )}
           </div>
 
-          <div className="flex items-center gap-2.5 shrink-0">
+          <div className="flex items-center gap-2 shrink-0">
             {IS_DEMO_MODE && (
               <button
                 type="button"
@@ -303,21 +423,39 @@ export function App() {
                   await loadAll();
                   toast.info('已重置在线演示数据');
                 }}
-                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl border border-amber-200 bg-amber-50 text-[11px] font-medium text-amber-800 hover:bg-amber-100 transition-colors"
+                className="btn-secondary inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium"
                 title="清空浏览器本地演练修改，恢复初始示例商品"
               >
-                <RotateCcw className="w-3 h-3" />
-                重置演示数据
+                <RotateCcw className="w-3.5 h-3.5" />
+                重置演示
               </button>
             )}
             <button
               type="button"
+              onClick={() => void handleToggleNotify()}
+              className={`btn-secondary p-2 rounded-xl ${
+                notifyEnabled ? 'text-slate-900' : 'text-slate-500'
+              }`}
+              title={
+                notifyEnabled
+                  ? '桌面提醒已开启（点击关闭）'
+                  : '开启桌面提醒：遇到验证码或批量完成时弹窗通知'
+              }
+            >
+              {notifyEnabled ? (
+                <Bell className="w-3.5 h-3.5 text-emerald-600" />
+              ) : (
+                <BellOff className="w-3.5 h-3.5" />
+              )}
+            </button>
+            <button
+              type="button"
               onClick={handleToggleHeadless}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-slate-200/90 bg-white text-xs font-medium text-slate-700 hover:bg-slate-50 shadow-2xs transition-colors"
+              className="btn-secondary inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium"
               title={
                 headless
-                  ? '当前：自动填表时不弹出浏览器窗口（静默运行）'
-                  : '当前：自动填表时弹出浏览器窗口（方便实时监看或扫码）'
+                  ? '当前：自动填表时不弹出浏览器窗口（后台静默）'
+                  : '当前：自动填表时弹出浏览器窗口（方便监看或扫码）'
               }
             >
               {headless ? (
@@ -327,7 +465,7 @@ export function App() {
                 </>
               ) : (
                 <>
-                  <Eye className="w-3.5 h-3.5 text-indigo-600" />
+                  <Eye className="w-3.5 h-3.5 text-slate-700" />
                   前台可视填表
                 </>
               )}
@@ -335,32 +473,45 @@ export function App() {
           </div>
         </header>
 
-        {/* Online GitHub Pages Demo Notice */}
-        {IS_DEMO_MODE && (
-          <div className="bg-sky-50/90 border-b border-sky-200/80 px-6 py-2 flex flex-wrap items-center justify-between gap-2 text-xs text-sky-900">
-            <span>
-              <strong>在线演示预览版：</strong>
-              当前运行在浏览器纯静态模式（数据存储在本地 localStorage，推草稿箱与素材导入均为仿真演练）。如需读取本地电脑硬盘素材并操控真实拼多多浏览器，请下载源码本地运行 <code className="px-1.5 py-0.5 rounded bg-sky-100 font-mono text-[11px]">npm start</code>。
+        {/* Subtle Dismissible Demo Notice */}
+        {IS_DEMO_MODE && !demoNoticeDismissed && (
+          <div className="bg-amber-50/70 border-b border-amber-200/70 px-6 py-2 flex items-center justify-between gap-3 text-xs text-amber-900 shrink-0">
+            <span className="truncate">
+              <strong>在线演示版：</strong>
+              数据保存在浏览器本地，推送与导入均为仿真。如需操控真实拼多多后台，请本地运行{' '}
+              <code className="px-1.5 py-0.5 rounded bg-white/80 border border-amber-200 font-mono text-[11px]">
+                npm start
+              </code>
             </span>
-            <a
-              href="https://github.com/cancan-663/pdd"
-              target="_blank"
-              rel="noreferrer"
-              className="font-semibold text-sky-700 hover:underline shrink-0"
-            >
-              前往 GitHub 仓库 →
-            </a>
+            <div className="flex items-center gap-3 shrink-0">
+              <a
+                href="https://github.com/cancan-663/pdd"
+                target="_blank"
+                rel="noreferrer"
+                className="font-semibold text-amber-900 hover:underline"
+              >
+                GitHub 仓库 →
+              </a>
+              <button
+                type="button"
+                onClick={() => setDemoNoticeDismissed(true)}
+                className="p-0.5 rounded text-amber-700 hover:bg-amber-100"
+                title="暂时收起"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
           </div>
         )}
 
         {/* Auth / Captcha Pause Banner */}
         {authPausedShops.length > 0 && (
-          <div className="bg-amber-50 border-b border-amber-200 px-6 py-2.5 flex flex-wrap items-center justify-between gap-3">
+          <div className="bg-amber-50 border-b border-amber-200 px-6 py-2.5 flex flex-wrap items-center justify-between gap-3 shrink-0">
             <div className="flex items-center gap-2 text-xs text-amber-900 font-medium">
               <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
               <span>
                 店铺「{authPausedShops.map((s) => s.name).join('、')}
-                」触发登录过期或安全验证，队列已暂停并唤起浏览器窗口，完成扫码/滑块后请点击继续：
+                」触发登录过期或安全验证，队列已暂停并唤起浏览器，完成扫码/滑块后请点击继续：
               </span>
             </div>
             <div className="flex items-center gap-2">
@@ -379,14 +530,14 @@ export function App() {
           </div>
         )}
 
-        {/* Manual Pause Banner (distinct from captcha/login expiration!) */}
+        {/* Manual / Restart Pause Banner */}
         {manualPausedShops.length > 0 && (
-          <div className="bg-slate-100 border-b border-slate-200 px-6 py-2 flex flex-wrap items-center justify-between gap-3">
+          <div className="bg-slate-100 border-b border-slate-200 px-6 py-2 flex flex-wrap items-center justify-between gap-3 shrink-0">
             <div className="flex items-center gap-2 text-xs text-slate-700 font-medium">
               <PauseCircle className="w-4 h-4 text-slate-500 shrink-0" />
               <span>
                 店铺「{manualPausedShops.map((s) => s.name).join('、')}
-                」自动队列已手动暂停，新推入的任务将暂缓执行：
+                」自动队列已暂停，待执行任务将在恢复后继续：
               </span>
             </div>
             <div className="flex items-center gap-2">
@@ -395,7 +546,7 @@ export function App() {
                   key={s.id}
                   type="button"
                   onClick={() => void handleResumeShop(s.id)}
-                  className="inline-flex items-center gap-1 px-3 py-1 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800"
+                  className="btn-dark inline-flex items-center gap-1 px-3 py-1 rounded-lg text-xs font-semibold"
                 >
                   <Play className="w-3 h-3" />
                   恢复「{s.name}」队列
@@ -405,11 +556,15 @@ export function App() {
           </div>
         )}
 
-        <main className="flex-1 overflow-y-auto p-6">
+        <main
+          className={`flex-1 overflow-y-auto px-6 pt-5 transition-[padding] ${
+            dockVisible ? 'pb-48' : 'pb-24'
+          }`}
+        >
           <div className="max-w-[1440px] mx-auto">
             <div className={nav === 'workbench' ? 'block' : 'hidden'}>
               <WorkbenchPage
-                isActive={nav === 'workbench' && !liveDetailProduct}
+                isActive={nav === 'workbench' && !liveDetailProduct && !shortcutsOpen}
                 products={products}
                 templates={templates}
                 shops={shops}
@@ -420,6 +575,7 @@ export function App() {
                 onRefresh={loadAll}
                 onOpenDetail={(item) => setDetailProduct(item)}
                 onPushSingle={handlePushSingle}
+                onOpenDraft={handleOpenDraft}
                 onGoImport={() => setNav('import')}
               />
             </div>
@@ -441,6 +597,7 @@ export function App() {
                 isActive={nav === 'templates'}
                 templates={templates}
                 models={models}
+                products={products}
                 onRefresh={loadAll}
               />
             </div>
@@ -451,6 +608,7 @@ export function App() {
                 queueState={queueState}
                 tasks={tasks}
                 selectors={selectors}
+                onOpenDraft={handleOpenDraft}
                 onRefresh={loadAll}
               />
             </div>
@@ -470,21 +628,70 @@ export function App() {
             prev.map((p) => (p.id === updated.id ? updated : p)),
           );
         }}
-        onPushSingle={handlePushSingle}
+        onPushSingle={(item, shopId) =>
+          handlePushSingle(item, shopId, { closeDrawer: true })
+        }
+        onOpenDraft={handleOpenDraft}
       />
 
       {/* Bottom-right Floating Queue Console */}
       <LiveQueueDock
         tasks={tasks}
+        shops={shops}
         queueState={queueState}
         onResumeShop={handleResumeShop}
         onCancelTask={async (taskId) => {
-          await api.cancelTask(taskId);
-          await pollActiveState();
-          toast.info('已取消排队任务');
+          try {
+            await api.cancelTask(taskId);
+            await pollActiveState();
+            toast.info('已取消排队任务');
+          } catch (err) {
+            toast.error(err instanceof Error ? err.message : String(err));
+          }
         }}
         onJumpToLogs={() => setNav('shops')}
+        onVisibleChange={setDockVisible}
       />
+
+      {/* Shortcuts Modal */}
+      {shortcutsOpen && (
+        <div
+          onClick={() => setShortcutsOpen(false)}
+          className="fixed inset-0 z-[85] bg-slate-950/40 backdrop-blur-[2px] flex items-center justify-center p-4 animate-fade-in"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-md bg-white rounded-2xl shadow-2xl ring-1 ring-slate-900/10 p-5 space-y-3.5 animate-pop-in"
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-semibold text-slate-900 flex items-center gap-2">
+                <Keyboard className="w-4 h-4 text-slate-600" />
+                常用键盘快捷键
+              </h3>
+              <button
+                type="button"
+                onClick={() => setShortcutsOpen(false)}
+                className="p-1 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="divide-y divide-slate-100">
+              {SHORTCUTS.map((sc) => (
+                <div
+                  key={sc.keys}
+                  className="py-2 flex items-center justify-between gap-4 text-xs"
+                >
+                  <span className="text-slate-700">{sc.desc}</span>
+                  <kbd className="px-2 py-0.5 rounded-md bg-slate-100 border border-slate-200 font-mono text-[11px] font-semibold text-slate-800 shrink-0">
+                    {sc.keys}
+                  </kbd>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
@@ -510,15 +717,15 @@ function NavBtn({
       onClick={onClick}
       className={`relative w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-[13px] transition-all ${
         active
-          ? 'bg-white text-slate-900 font-semibold shadow-[0_1px_3px_rgba(15,23,42,0.07)] ring-1 ring-slate-900/5'
-          : 'text-slate-600 hover:text-slate-900 hover:bg-slate-200/55 font-medium'
+          ? 'bg-white text-slate-900 font-semibold shadow-[0_1px_2px_rgba(15,23,42,0.06),0_4px_12px_-6px_rgba(15,23,42,0.08)] ring-1 ring-slate-900/[0.06]'
+          : 'text-slate-600 hover:text-slate-900 hover:bg-white/55 font-medium'
       }`}
     >
       {active && (
-        <span className="absolute left-0 top-2 bottom-2 w-[3px] rounded-r-full bg-[#e02e24]" />
+        <span className="absolute left-0 top-2.5 bottom-2.5 w-[3px] rounded-r-full bg-[#e02e24]" />
       )}
       <span className="flex items-center gap-2.5">
-        <span className={active ? 'text-[#e02e24]' : 'text-slate-400'}>
+        <span className={active ? 'text-[#e02e24]' : 'text-slate-500'}>
           {icon}
         </span>
         {label}
@@ -530,7 +737,7 @@ function NavBtn({
               ? 'bg-indigo-100 text-indigo-700 font-semibold'
               : active
                 ? 'bg-slate-100 text-slate-700 font-semibold'
-                : 'bg-slate-200/70 text-slate-600'
+                : 'bg-slate-900/[0.06] text-slate-600'
           }`}
         >
           {badge}

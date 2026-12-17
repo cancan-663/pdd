@@ -103,19 +103,20 @@ export function ConfirmProvider({ children }: { children: ReactNode }) {
             <div className="flex items-center justify-end gap-2 pt-1">
               <button
                 type="button"
+                autoFocus={isDanger}
                 onClick={() => closeWith(false)}
-                className="px-3.5 py-1.5 rounded-xl border border-slate-200 bg-white text-xs font-medium text-slate-700 hover:bg-slate-50 transition-colors"
+                className="btn-secondary px-3.5 py-1.5 rounded-xl text-xs font-medium"
               >
                 {dialog.cancelLabel || '取消 (Esc)'}
               </button>
               <button
                 type="button"
-                autoFocus
+                autoFocus={!isDanger}
                 onClick={() => closeWith(true)}
-                className={`px-4 py-1.5 rounded-xl text-xs font-semibold text-white transition-colors shadow-xs ${
+                className={`px-4 py-1.5 rounded-xl text-xs font-semibold text-white transition-all active:scale-[0.985] ${
                   isDanger
-                    ? 'bg-rose-600 hover:bg-rose-700'
-                    : 'bg-[#e02e24] hover:bg-[#c8231a]'
+                    ? 'bg-rose-600 hover:bg-rose-700 border border-rose-700 shadow-xs'
+                    : 'btn-primary'
                 }`}
               >
                 {dialog.confirmLabel || '确认执行'}
