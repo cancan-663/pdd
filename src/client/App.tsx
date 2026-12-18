@@ -15,6 +15,7 @@ import {
   BellOff,
   Keyboard,
   X,
+  BookOpen,
 } from 'lucide-react';
 import type {
   CaseTemplate,
@@ -32,6 +33,7 @@ import { TemplatesPage } from './pages/TemplatesPage';
 import { ShopsLogsPage } from './pages/ShopsLogsPage';
 import { ProductDetailDrawer } from './components/ProductDetailDrawer';
 import { LiveQueueDock } from './components/LiveQueueDock';
+import { OnboardingGuideModal } from './components/OnboardingGuideModal';
 import { useToast } from './components/Toast';
 
 type NavKey = 'workbench' | 'import' | 'templates' | 'shops';
@@ -63,6 +65,13 @@ export function App() {
   const [dockVisible, setDockVisible] = useState(false);
   const [demoNoticeDismissed, setDemoNoticeDismissed] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const [guideOpen, setGuideOpen] = useState(() => {
+    try {
+      return localStorage.getItem('pdd_lister_guide_seen_v1') !== '1';
+    } catch {
+      return false;
+    }
+  });
   const [notifyEnabled, setNotifyEnabled] = useState(() => {
     try {
       return localStorage.getItem('pdd_lister_notify') === '1';
@@ -183,6 +192,26 @@ export function App() {
   // 未加载完 selectors 前不渲染环境标签，避免瞬间误闪“真实后台”
   const envLoaded = selectors !== null;
   const isMockMode = Boolean(selectors?.publishUrl.includes('/mock-pdd/'));
+
+  const closeGuide = useCallback(() => {
+    setGuideOpen(false);
+    try {
+      localStorage.setItem('pdd_lister_guide_seen_v1', '1');
+    } catch {
+      // 忽略本地存储异常
+    }
+  }, []);
+
+  const handleGuideJump = useCallback(
+    (targetNav: NavKey, guideToast?: string) => {
+      closeGuide();
+      setNav(targetNav);
+      if (guideToast) {
+        toast.info(guideToast, { durationMs: 5500 });
+      }
+    },
+    [closeGuide, toast],
+  );
 
   const handleToggleNotify = async () => {
     if (notifyEnabled) {
@@ -363,6 +392,20 @@ export function App() {
 
           <button
             type="button"
+            onClick={() => setGuideOpen(true)}
+            className="w-full px-3 py-2 rounded-xl text-xs text-slate-700 hover:text-slate-900 bg-white/80 hover:bg-white border border-slate-900/[0.06] shadow-[0_1px_2px_rgba(15,23,42,0.04)] flex items-center justify-between transition-all"
+          >
+            <span className="inline-flex items-center gap-2 font-semibold">
+              <BookOpen className="w-3.5 h-3.5 text-[#e02e24]" />
+              新手教程
+            </span>
+            <span className="px-1.5 py-0.5 rounded bg-rose-50 text-[#e02e24] text-[10px] font-semibold">
+              3分钟上手
+            </span>
+          </button>
+
+          <button
+            type="button"
             onClick={() => setShortcutsOpen(true)}
             className="w-full px-3 py-2 rounded-xl text-xs text-slate-600 hover:text-slate-900 hover:bg-white/65 border border-transparent hover:border-slate-900/[0.06] flex items-center justify-between transition-all"
           >
@@ -415,6 +458,15 @@ export function App() {
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => setGuideOpen(true)}
+              className="btn-secondary inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium"
+              title="打开 3 分钟图文新手教程"
+            >
+              <BookOpen className="w-3.5 h-3.5 text-[#e02e24]" />
+              新手教程
+            </button>
             {IS_DEMO_MODE && (
               <button
                 type="button"
@@ -564,7 +616,12 @@ export function App() {
           <div className="max-w-[1440px] mx-auto">
             <div className={nav === 'workbench' ? 'block' : 'hidden'}>
               <WorkbenchPage
-                isActive={nav === 'workbench' && !liveDetailProduct && !shortcutsOpen}
+                isActive={
+                  nav === 'workbench' &&
+                  !liveDetailProduct &&
+                  !shortcutsOpen &&
+                  !guideOpen
+                }
                 products={products}
                 templates={templates}
                 shops={shops}
@@ -594,7 +651,7 @@ export function App() {
 
             <div className={nav === 'templates' ? 'block' : 'hidden'}>
               <TemplatesPage
-                isActive={nav === 'templates'}
+                isActive={nav === 'templates' && !guideOpen && !shortcutsOpen}
                 templates={templates}
                 models={models}
                 products={products}
@@ -651,6 +708,14 @@ export function App() {
         }}
         onJumpToLogs={() => setNav('shops')}
         onVisibleChange={setDockVisible}
+      />
+
+      {/* Beginner Onboarding Guide Modal */}
+      <OnboardingGuideModal
+        open={guideOpen}
+        isDemoMode={IS_DEMO_MODE}
+        onClose={closeGuide}
+        onJumpTo={handleGuideJump}
       />
 
       {/* Shortcuts Modal */}
