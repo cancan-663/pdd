@@ -11,13 +11,18 @@ import {
   Link2,
   Loader2,
   AlertTriangle,
+  SkipForward,
+  Info,
 } from 'lucide-react';
 import type {
   CaseTemplate,
+  DeviceModel,
+  PriceTemplate,
   ProductItem,
   ProductSku,
   Shop,
 } from '@shared/types';
+import { explainSkuPrice } from '@shared/priceExplain';
 import { api, fileUrl } from '../api/client';
 import { ProductStatusBadge } from './StatusBadge';
 import { AppCheckbox } from './AppCheckbox';
@@ -36,6 +41,8 @@ interface Props {
   itemIds: string[];
   allProducts: ProductItem[];
   templates: CaseTemplate[];
+  priceTemplates?: PriceTemplate[];
+  models?: DeviceModel[];
   shops: Shop[];
   defaultShopId: string;
   onClose: () => void;
@@ -47,6 +54,8 @@ export function FocusReviewModal({
   itemIds,
   allProducts,
   templates,
+  priceTemplates = [],
+  models = [],
   shops,
   defaultShopId,
   onClose,
@@ -75,6 +84,8 @@ export function FocusReviewModal({
   const [batchMode, setBatchMode] = useState<'set' | 'delta' | 'ending'>('delta');
   const [batchPriceVal, setBatchPriceVal] = useState('');
   const [batchStockVal, setBatchStockVal] = useState('');
+  const [skippedIds, setSkippedIds] = useState<Set<string>>(new Set());
+  const [explainSkuId, setExplainSkuId] = useState<string | null>(null);
 
   const lastSavedJsonRef = useRef<string>(
     currentItem ? JSON.stringify(currentItem) : '',
@@ -242,6 +253,7 @@ export function FocusReviewModal({
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
       if (e.key === 'Escape') {
         e.preventDefault();
         void handleClose();
@@ -279,6 +291,10 @@ export function FocusReviewModal({
   if (!draft || !preflight) return null;
 
   const activeTpl = templates.find((t) => t.id === draft.templateId) || null;
+  const activePriceTpl =
+    priceTemplates.find(
+      (p) => p.id === (draft.priceTemplateId || activeTpl?.priceTemplateId || ''),
+    ) || null;
   const titleStats = calcPddTitleUnits(draft.title);
   const allGallery = [
     ...draft.mainImages.map((img) => ({ ...img, tag: '主图' })),
@@ -449,12 +465,23 @@ export function FocusReviewModal({
     rowIdx: number,
     colKey: string,
   ) => {
+    // 中文输入法组词选词阶段按 Enter 不触发跳行
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
     if (e.key === 'Enter' || e.key === 'ArrowDown') {
       e.preventDefault();
       skuInputRefs.current.get(`${rowIdx + 1}:${colKey}`)?.focus();
     } else if (e.key === 'ArrowUp') {
       e.preventDefault();
       skuInputRefs.current.get(`${rowIdx - 1}:${colKey}`)?.focus();
+    }
+  };
+
+  const handleSkipForLater = async () => {
+    if (!draft) return;
+    setSkippedIds((prev) => new Set(prev).add(draft.id));
+    toast.info(`已标记「${draft.styleCode}」稍后处理`);
+    if (index + 1 < itemIds.length) {
+      await goIndex(index + 1);
     }
   };
 
@@ -476,6 +503,16 @@ export function FocusReviewModal({
             {draft.name}
           </span>
           <ProductStatusBadge status={draft.status} />
+          {skippedIds.has(draft.id) && (
+            <span className="px-2 py-0.5 rounded-md bg-[#eef1f6] text-[#455568] text-xs font-medium shrink-0">
+              稍后处理
+            </span>
+          )}
+          {skippedIds.size > 0 && !skippedIds.has(draft.id) && (
+            <span className="text-xs text-[#54657a] shrink-0 hidden md:inline">
+              已跳过 {skippedIds.size} 款
+            </span>
+          )}
           {isDirty && (
             <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-50 text-amber-800 border border-amber-200 text-xs font-medium shrink-0">
               <span className="w-1.5 h-1.5 rounded-full bg-amber-500" />
@@ -510,13 +547,23 @@ export function FocusReviewModal({
 
           <button
             type="button"
+            onClick={() => void handleSkipForLater()}
+            className="btn-secondary inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-medium"
+            title="跳过当前款并标记为稍后处理"
+          >
+            <SkipForward className="w-3.5 h-3.5 text-[#54657a]" />
+            稍后处理
+          </button>
+
+          <button
+            type="button"
             onClick={() =>
               void saveDraft().then((s) => {
                 if (s) toast.success(`已保存「${s.styleCode}」`);
               })
             }
             disabled={saving || !isDirty}
-            className="btn-dark inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl text-xs font-medium disabled:opacity-40"
+            className="btn-dark inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-medium disabled:opacity-40"
           >
             <Save className="w-3.5 h-3.5" />
             {saving ? '保存中...' : '保存'}
@@ -526,7 +573,7 @@ export function FocusReviewModal({
             type="button"
             onClick={() => void handleSaveAndPush()}
             disabled={pushing || !targetShopId || isBusyQueue}
-            className="btn-primary inline-flex items-center gap-1.5 px-4 py-1.5 rounded-xl text-xs font-semibold disabled:opacity-45"
+            className="btn-primary inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg text-xs font-semibold disabled:opacity-45"
           >
             {pushing ? (
               <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -536,10 +583,10 @@ export function FocusReviewModal({
             {pushing
               ? '提交中...'
               : isBusyQueue
-                ? '队列处理中'
+                ? '处理中'
                 : index + 1 < itemIds.length
-                  ? '保存并推送 → 下一款'
-                  : '保存并推入草稿箱'}
+                  ? '加入队列并下一款'
+                  : '加入草稿队列'}
           </button>
 
           <button
@@ -717,6 +764,7 @@ export function FocusReviewModal({
                     <button
                       type="button"
                       onClick={() => {
+                        const prevTitle = draft.title;
                         setDraft({
                           ...draft,
                           title: renderTemplateTitlePreview(
@@ -725,12 +773,16 @@ export function FocusReviewModal({
                             draft.styleCode,
                           ),
                         });
-                        toast.info('已按模板重生成标题预览（保存后生效）');
+                        toast.info('已按模板重生成标题预览（保存后生效）', {
+                          actionLabel: '撤销',
+                          onAction: () =>
+                            setDraft((cur) => (cur ? { ...cur, title: prevTitle } : cur)),
+                        });
                       }}
-                      className="inline-flex items-center gap-1 text-xs text-sky-700 hover:text-sky-900 font-medium"
+                      className="inline-flex items-center gap-1 text-xs text-[#215b97] hover:underline font-medium"
                     >
                       <Wand2 className="w-3.5 h-3.5" />
-                      重生成
+                      按模板重生成
                     </button>
                   )}
                 </div>
@@ -928,6 +980,14 @@ export function FocusReviewModal({
                 <tbody className="divide-y divide-slate-100 bg-white">
                   {filteredSkus.map((sku, rIdx) => {
                     const badPrice = preflight.invertedPriceSkuIds.has(sku.id);
+                    const explanation = explainSkuPrice({
+                      sku,
+                      product: draft,
+                      template: activeTpl,
+                      priceTemplate: activePriceTpl,
+                      models,
+                    });
+                    const showExplain = explainSkuId === sku.id;
                     return (
                       <tr
                         key={sku.id}
@@ -948,29 +1008,63 @@ export function FocusReviewModal({
                             }
                           />
                         </td>
-                        <td className="py-1.5 px-3 font-medium text-slate-800">
+                        <td className="py-1.5 px-3 font-medium text-[#182336]">
                           {sku.variantName}
                         </td>
-                        <td className="py-1.5 px-3 text-slate-600">
-                          {sku.modelName}
+                        <td className="py-1.5 px-3 text-[#54657a]">
+                          <div>{sku.modelName}</div>
+                          {showExplain && (
+                            <div className="mt-1 p-2 rounded-lg bg-[#f4f6f9] border border-[#dce3ea] text-[11px] text-[#182336] space-y-0.5">
+                              <div className="font-semibold">
+                                当前拼单价 ¥{explanation.finalGroupPrice.toFixed(2)}
+                              </div>
+                              {explanation.lines.map((ln, idx) => (
+                                <div
+                                  key={idx}
+                                  className="flex items-center justify-between gap-2 text-[#54657a]"
+                                >
+                                  <span>{ln.label}</span>
+                                  <span className="tabular-nums font-medium text-[#182336]">
+                                    {idx === 0
+                                      ? `¥${ln.amount.toFixed(2)}`
+                                      : `${ln.amount >= 0 ? '+' : '-'}¥${Math.abs(ln.amount).toFixed(2)}`}
+                                  </span>
+                                </div>
+                              ))}
+                            </div>
+                          )}
                         </td>
                         <td className="py-1.5 px-3">
-                          <NumberInput
-                            ref={(el) => {
-                              if (el) skuInputRefs.current.set(`${rIdx}:group`, el);
-                              else skuInputRefs.current.delete(`${rIdx}:group`);
-                            }}
-                            step="0.1"
-                            min={0.01}
-                            value={sku.groupPrice}
-                            onKeyDown={(e) => handleCellKeyDown(e, rIdx, 'group')}
-                            onChange={(val) =>
-                              updateSkuField(sku.id, 'groupPrice', val ?? 0)
-                            }
-                            className={`w-full px-2 py-1 border rounded-lg focus:outline-none focus:border-slate-900 ${
-                              badPrice ? 'border-rose-400 bg-white' : 'border-slate-200'
-                            }`}
-                          />
+                          <div className="flex items-center gap-1">
+                            <NumberInput
+                              ref={(el) => {
+                                if (el) skuInputRefs.current.set(`${rIdx}:group`, el);
+                                else skuInputRefs.current.delete(`${rIdx}:group`);
+                              }}
+                              step="0.1"
+                              min={0.01}
+                              value={sku.groupPrice}
+                              onKeyDown={(e) => handleCellKeyDown(e, rIdx, 'group')}
+                              onChange={(val) =>
+                                updateSkuField(sku.id, 'groupPrice', val ?? 0)
+                              }
+                              className={`w-full px-2 py-1 border rounded-lg focus:outline-none focus:border-[#26598b] ${
+                                badPrice ? 'border-[#c52b22] bg-white' : 'border-[#cfd6de]'
+                              }`}
+                            />
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setExplainSkuId(showExplain ? null : sku.id)
+                              }
+                              title={explanation.summaryText}
+                              className={`p-1 rounded text-[#54657a] hover:text-[#215b97] shrink-0 ${
+                                showExplain ? 'bg-[#e6f2ff] text-[#145f9a]' : ''
+                              }`}
+                            >
+                              <Info className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
                         </td>
                         <td className="py-1.5 px-3">
                           <NumberInput

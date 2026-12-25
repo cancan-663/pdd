@@ -1,10 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Rocket,
+  Send,
   Search,
   Trash2,
-  SlidersHorizontal,
-  Layers,
   FolderPlus,
   Focus,
   X,
@@ -14,16 +12,27 @@ import {
   CopyPlus,
   ExternalLink,
   Download,
-  AlertTriangle,
   Loader2,
-  Store,
+  MoreHorizontal,
+  ChevronDown,
+  Image as ImageIcon,
+  CheckCircle2,
+  Play,
+  SlidersHorizontal,
+  Compass,
 } from 'lucide-react';
 import type {
+  AttributeTemplate,
   CaseTemplate,
+  ColorTemplate,
+  DeviceModel,
+  PriceTemplate,
   ProductItem,
   ProductStatus,
+  QueueTask,
   Shop,
 } from '@shared/types';
+import { explainBaseGroupPrice } from '@shared/priceExplain';
 import { api, fileUrl, IS_DEMO_MODE } from '../api/client';
 import { ProductStatusBadge } from '../components/StatusBadge';
 import { FocusReviewModal } from '../components/FocusReviewModal';
@@ -32,15 +41,36 @@ import { useToast } from '../components/Toast';
 import { useConfirm } from '../components/ConfirmDialog';
 import { checkProductPreflight, type PreflightReport } from '../utils/preflight';
 
+export type WorkbenchFilterKey =
+  | 'all'
+  | 'draft_pending'
+  | 'paused_review'
+  | 'ready'
+  | 'in_progress'
+  | 'pending_verify'
+  | 'draft_saved'
+  | 'failed'
+  | 'attention';
+
 interface Props {
   isActive: boolean;
   products: ProductItem[];
   templates: CaseTemplate[];
+  attributeTemplates: AttributeTemplate[];
+  colorTemplates: ColorTemplate[];
+  priceTemplates: PriceTemplate[];
+  models: DeviceModel[];
   shops: Shop[];
+  tasks: QueueTask[];
   pausedShopIds: string[];
   selectedShopId: string;
   onSelectShopId: (id: string) => void;
   headless: boolean;
+  isMockMode?: boolean;
+  showOnboardingBar?: boolean;
+  onDismissOnboardingBar?: () => void;
+  onOpenGuide?: () => void;
+  externalFilterOverride?: { filter: WorkbenchFilterKey; seq: number } | null;
   onRefresh: () => Promise<void>;
   onOpenDetail: (item: ProductItem) => void;
   onPushSingle: (
@@ -50,10 +80,29 @@ interface Props {
   ) => Promise<void>;
   onOpenDraft: (shopId?: string | null, url?: string | null) => Promise<void>;
   onGoImport: () => void;
+  onJumpToLogs: () => void;
 }
 
-type FilterKey = 'all' | ProductStatus | 'in_progress' | 'attention';
 type SortKey = 'updated' | 'styleCode' | 'price_asc' | 'price_desc' | 'sku_desc';
+
+type BatchActionKind =
+  | 'shop'
+  | 'template'
+  | 'price_delta'
+  | 'attr_tpl'
+  | 'color_tpl'
+  | 'price_tpl';
+
+function isItemPendingVerify(item: ProductItem): boolean {
+  return (
+    item.status === 'pending_verify' ||
+    (item.status === 'draft_saved' && Boolean(item.lastError))
+  );
+}
+
+function getEffectiveStatus(item: ProductItem): ProductStatus {
+  return isItemPendingVerify(item) ? 'pending_verify' : item.status;
+}
 
 function getProductPriceRange(item: ProductItem) {
   const active = item.skus.filter((s) => s.enabled);
@@ -75,36 +124,56 @@ export function WorkbenchPage({
   isActive,
   products,
   templates,
+  attributeTemplates,
+  colorTemplates,
+  priceTemplates,
+  models,
   shops,
+  tasks,
   pausedShopIds,
   selectedShopId,
   onSelectShopId,
   headless,
+  isMockMode = true,
+  showOnboardingBar = false,
+  onDismissOnboardingBar,
+  onOpenGuide,
+  externalFilterOverride,
   onRefresh,
   onOpenDetail,
   onPushSingle,
   onOpenDraft,
   onGoImport,
+  onJumpToLogs,
 }: Props) {
   const toast = useToast();
   const confirm = useConfirm();
   const searchRef = useRef<HTMLInputElement>(null);
   const rowRefs = useRef<Map<string, HTMLElement>>(new Map());
 
-  const [statusFilter, setStatusFilter] = useState<FilterKey>('all');
+  const [statusFilter, setStatusFilter] = useState<WorkbenchFilterKey>('all');
   const [shopFilter, setShopFilter] = useState<string>('all');
   const [keyword, setKeyword] = useState('');
   const [sortKey, setSortKey] = useState<SortKey>('updated');
   const [viewMode, setViewMode] = useState<'table' | 'grid'>('table');
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
 
-  const [batchShopId, setBatchShopId] = useState('');
-  const [batchTemplateId, setBatchTemplateId] = useState('');
-  const [preserveTitleOnBatch, setPreserveTitleOnBatch] = useState(true);
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+  const [batchEditorOpen, setBatchEditorOpen] = useState(false);
+  const [batchKind, setBatchKind] = useState<BatchActionKind>('shop');
+  const [batchShopValue, setBatchShopValue] = useState('');
+  const [batchTemplateValue, setBatchTemplateValue] = useState('');
+  const [batchSubTplValue, setBatchSubTplValue] = useState('');
+  const [batchPriceDelta, setBatchPriceDelta] = useState('');
+  const [batchPreserveTitle, setBatchPreserveTitle] = useState(true);
+  const [pushShopMode, setPushShopMode] = useState<'per_product' | string>('per_product');
+
   const [pushingBatch, setPushingBatch] = useState(false);
   const [pushingRowId, setPushingRowId] = useState<string | null>(null);
   const [cloningId, setCloningId] = useState<string | null>(null);
   const [batchBusy, setBatchBusy] = useState(false);
+  const [approvingId, setApprovingId] = useState<string | null>(null);
+  const [previewShot, setPreviewShot] = useState<string | null>(null);
 
   const [highlightedId, setHighlightedId] = useState<string | null>(null);
   const [hoverPreview, setHoverPreview] = useState<{
@@ -114,6 +183,31 @@ export function WorkbenchPage({
     left: number;
   } | null>(null);
   const [focusSnapshotIds, setFocusSnapshotIds] = useState<string[] | null>(null);
+  const [hasReviewedOnce, setHasReviewedOnce] = useState(() => {
+    try {
+      return localStorage.getItem('pdd_lister_reviewed_once_v1') === '1';
+    } catch {
+      return false;
+    }
+  });
+
+  const markReviewedOnce = () => {
+    if (hasReviewedOnce) return;
+    setHasReviewedOnce(true);
+    try {
+      localStorage.setItem('pdd_lister_reviewed_once_v1', '1');
+    } catch {
+      // ignore
+    }
+  };
+
+  // 响应外部结果单点击「查看待处理商品」
+  useEffect(() => {
+    if (!externalFilterOverride) return;
+    setStatusFilter(externalFilterOverride.filter);
+    setShopFilter('all');
+    setKeyword('');
+  }, [externalFilterOverride]);
 
   // 清除已被删除商品的勾选残留
   useEffect(() => {
@@ -137,31 +231,59 @@ export function WorkbenchPage({
     return map;
   }, [products]);
 
-  const stats = useMemo(
-    () => ({
+  const taskById = useMemo(() => new Map(tasks.map((t) => [t.id, t])), [tasks]);
+
+  const stats = useMemo(() => {
+    let pending = 0;
+    let review = 0;
+    let ready = 0;
+    let inProgress = 0;
+    let verify = 0;
+    let saved = 0;
+    let failed = 0;
+    for (const p of products) {
+      const st = getEffectiveStatus(p);
+      if (st === 'draft_pending') pending++;
+      else if (st === 'paused_review') review++;
+      else if (st === 'ready') ready++;
+      else if (st === 'queued' || st === 'running') inProgress++;
+      else if (st === 'pending_verify') verify++;
+      else if (st === 'draft_saved') saved++;
+      else if (st === 'failed' || st === 'paused_auth') failed++;
+    }
+    return {
       total: products.length,
-      pending: products.filter((p) => p.status === 'draft_pending').length,
-      ready: products.filter((p) => p.status === 'ready').length,
-      inProgress: products.filter(
-        (p) => p.status === 'queued' || p.status === 'running',
-      ).length,
-      saved: products.filter((p) => p.status === 'draft_saved').length,
-      attention: products.filter(
-        (p) => p.status === 'failed' || p.status === 'paused_auth',
-      ).length,
-    }),
-    [products],
-  );
+      pending,
+      review,
+      ready,
+      inProgress,
+      verify,
+      saved,
+      failed,
+      attention: review + verify + failed,
+    };
+  }, [products]);
 
   const filtered = useMemo(() => {
     const list = products.filter((p) => {
+      const st = getEffectiveStatus(p);
       if (statusFilter === 'in_progress') {
-        if (p.status !== 'queued' && p.status !== 'running') return false;
+        if (st !== 'queued' && st !== 'running') return false;
+      } else if (statusFilter === 'failed') {
+        if (st !== 'failed' && st !== 'paused_auth') return false;
       } else if (statusFilter === 'attention') {
-        if (p.status !== 'failed' && p.status !== 'paused_auth') return false;
-      } else if (statusFilter !== 'all' && p.status !== statusFilter) {
+        if (
+          st !== 'failed' &&
+          st !== 'paused_auth' &&
+          st !== 'paused_review' &&
+          st !== 'pending_verify'
+        ) {
+          return false;
+        }
+      } else if (statusFilter !== 'all' && st !== statusFilter) {
         return false;
       }
+
       if (shopFilter !== 'all') {
         if (shopFilter === '__unbound__') {
           if (p.targetShopId) return false;
@@ -207,9 +329,13 @@ export function WorkbenchPage({
     () => new Map(templates.map((t) => [t.id, t])),
     [templates],
   );
+  const priceTemplateMap = useMemo(
+    () => new Map(priceTemplates.map((p) => [p.id, p])),
+    [priceTemplates],
+  );
   const shopMap = useMemo(() => new Map(shops.map((s) => [s.id, s])), [shops]);
 
-  // 键盘导航：/ 聚焦，Esc 清空，↑/↓ 选行并滚动跟随，Space 勾选，Enter 打开详情
+  // 键盘导航：/ 聚焦，Esc 清空，↑/↓ 选行，Space 勾选，Enter 打开详情
   useEffect(() => {
     if (!isActive || focusSnapshotIds !== null) return;
     const onKeyDown = (e: KeyboardEvent) => {
@@ -226,6 +352,18 @@ export function WorkbenchPage({
       }
 
       if (e.key === 'Escape') {
+        if (previewShot) {
+          setPreviewShot(null);
+          return;
+        }
+        if (batchEditorOpen) {
+          setBatchEditorOpen(false);
+          return;
+        }
+        if (moreMenuOpen) {
+          setMoreMenuOpen(false);
+          return;
+        }
         if (target === searchRef.current && keyword) {
           e.preventDefault();
           setKeyword('');
@@ -266,20 +404,50 @@ export function WorkbenchPage({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [isActive, focusSnapshotIds, filtered, highlightedId, keyword, onOpenDetail]);
+  }, [
+    isActive,
+    focusSnapshotIds,
+    filtered,
+    highlightedId,
+    keyword,
+    onOpenDetail,
+    previewShot,
+    batchEditorOpen,
+    moreMenuOpen,
+  ]);
 
-  const filteredSelectedCount = filtered.filter((p) =>
-    selectedIds.has(p.id),
-  ).length;
+  const selectedProducts = useMemo(
+    () => products.filter((p) => selectedIds.has(p.id)),
+    [products, selectedIds],
+  );
+  const filteredSelectedCount = filtered.filter((p) => selectedIds.has(p.id)).length;
   const allFilteredSelected =
     filtered.length > 0 && filteredSelectedCount === filtered.length;
   const someFilteredSelected =
     filteredSelectedCount > 0 && !allFilteredSelected;
   const hiddenSelectedCount = selectedIds.size - filteredSelectedCount;
   const filteredReadyIds = useMemo(
-    () => filtered.filter((p) => p.status === 'ready').map((p) => p.id),
+    () => filtered.filter((p) => getEffectiveStatus(p) === 'ready').map((p) => p.id),
     [filtered],
   );
+
+  // 分析已选商品的店铺分布（默认按各自店铺分组提交，严格防串店）
+  const selectedShopGroups = useMemo(() => {
+    const fallbackId = selectedShopId || shops[0]?.id || '';
+    const map = new Map<string, ProductItem[]>();
+    for (const p of selectedProducts) {
+      const sid = p.targetShopId || fallbackId;
+      if (!sid) continue;
+      const list = map.get(sid) || [];
+      list.push(p);
+      map.set(sid, list);
+    }
+    return Array.from(map.entries()).map(([shopId, items]) => ({
+      shopId,
+      shopName: shopMap.get(shopId)?.name || '默认店铺',
+      items,
+    }));
+  }, [selectedProducts, selectedShopId, shops, shopMap]);
 
   const toggleAll = () => {
     setSelectedIds((prev) => {
@@ -300,7 +468,7 @@ export function WorkbenchPage({
       filteredReadyIds.forEach((id) => next.add(id));
       return next;
     });
-    toast.success(`已勾选当前列表 ${filteredReadyIds.length} 个已就绪商品`);
+    toast.success(`已勾选当前列表 ${filteredReadyIds.length} 款可提交商品`);
   };
 
   const toggleOne = (id: string) => {
@@ -312,11 +480,24 @@ export function WorkbenchPage({
     });
   };
 
+  // 支持撤销的辅助封装
+  const showUndoToast = (message: string, snapshot: ProductItem[]) => {
+    toast.success(message, {
+      actionLabel: '撤销',
+      durationMs: 7000,
+      onAction: async () => {
+        await api.batchRestoreProducts(snapshot);
+        await onRefresh();
+        toast.info(`已撤销，恢复了 ${snapshot.length} 款商品的原有数据`);
+      },
+    });
+  };
+
   const handlePush = async (ids?: string[], shopOverride?: string) => {
     const rawIds = ids || Array.from(selectedIds);
     const isSingle = Boolean(ids && ids.length === 1);
     if (rawIds.length === 0) {
-      toast.warning('请先勾选至少一个手机壳链接');
+      toast.warning('请先勾选至少一款商品');
       return;
     }
 
@@ -328,19 +509,11 @@ export function WorkbenchPage({
       (p) => p.status !== 'queued' && p.status !== 'running',
     );
     if (runnable.length === 0) {
-      toast.info('所选商品当前均已在队列或填表中，无需重复入队');
+      toast.info('所选商品均已在处理队列中，无需重复提交');
       return;
     }
 
-    const effectiveShopId =
-      shopOverride ||
-      (isSingle ? runnable[0].targetShopId || selectedShopId : selectedShopId);
-    if (!effectiveShopId) {
-      toast.warning('请先选择要推送的目标拼多多店铺');
-      return;
-    }
-
-    // 上架前体检：如有阻塞级异常（超长标题 / 价格倒挂 / 缺主图等），弹窗确认
+    // 上架前体检
     const badItems = runnable.filter(
       (p) => (preflightMap.get(p.id)?.errors.length || 0) > 0,
     );
@@ -348,33 +521,80 @@ export function WorkbenchPage({
       const sample = badItems[0];
       const reasons = preflightMap.get(sample.id)!.errors.slice(0, 2).join('；');
       const ok = await confirm({
-        title: `检测到 ${badItems.length} 款商品存在待修复项`,
-        description: `例如「${sample.styleCode}」：${reasons}。拼多多后台可能因此拦截保存，仍要强制推入草稿箱吗？`,
-        confirmLabel: '仍要推送',
-        cancelLabel: '先去修改',
+        title: `有 ${badItems.length} 款商品尚未通过提交前检查`,
+        description: `例如「${sample.styleCode} ${sample.name}」：${reasons}。\n拼多多草稿箱可能因此保存失败，仍要继续提交吗？`,
+        confirmLabel: '仍要提交',
+        cancelLabel: '先去完善',
       });
       if (!ok) return;
     }
 
-    // 跨店防串店确认
+    const fallbackShopId = selectedShopId || shops[0]?.id || '';
+
+    // 批量模式：若选择“按各自店铺提交”，严格分组入队防串店
+    if (!isSingle && !shopOverride && pushShopMode === 'per_product') {
+      const groupMap = new Map<string, string[]>();
+      for (const p of runnable) {
+        const sid = p.targetShopId || fallbackShopId;
+        if (!sid) continue;
+        const arr = groupMap.get(sid) || [];
+        arr.push(p.id);
+        groupMap.set(sid, arr);
+      }
+      const groups = Array.from(groupMap.entries()).map(([shopId, productIds]) => ({
+        shopId,
+        productIds,
+      }));
+      if (groups.length === 0) {
+        toast.warning('请先设置目标店铺');
+        return;
+      }
+      setPushingBatch(true);
+      try {
+        await api.enqueueMultiShop({ groups, headless });
+        setSelectedIds(new Set());
+        await onRefresh();
+        const summary = groups
+          .map((g) => `${shopMap.get(g.shopId)?.name || '店铺'} ${g.productIds.length} 款`)
+          .join('，');
+        toast.success(`已按绑定店铺加入草稿队列：${summary}`);
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : String(err));
+      } finally {
+        setPushingBatch(false);
+      }
+      return;
+    }
+
+    const effectiveShopId =
+      shopOverride ||
+      (isSingle
+        ? runnable[0].targetShopId || fallbackShopId
+        : pushShopMode !== 'per_product'
+          ? pushShopMode
+          : fallbackShopId);
+
+    if (!effectiveShopId) {
+      toast.warning('请先选择目标店铺');
+      return;
+    }
+
     const targetShop = shopMap.get(effectiveShopId);
     const mismatched = runnable.filter(
       (p) => p.targetShopId && p.targetShopId !== effectiveShopId,
     );
     if (mismatched.length > 0) {
       const ok = await confirm({
-        title: '检测到跨店铺推送',
-        description: `所选商品中有 ${mismatched.length} 款原绑定了其他店铺（如「${shopMap.get(mismatched[0].targetShopId!)?.name || '其他店'}」），确定统一改推至「${targetShop?.name || effectiveShopId}」草稿箱吗？`,
-        confirmLabel: `推入「${targetShop?.name || '目标店'}」`,
+        title: '确认跨店铺提交？',
+        description: `所选商品中有 ${mismatched.length} 款原本绑定了其他店铺（如「${shopMap.get(mismatched[0].targetShopId!)?.name || '其他店'}」）。\n确定统一提交到「${targetShop?.name || effectiveShopId}」草稿箱吗？`,
+        confirmLabel: `提交到「${targetShop?.name || '目标店'}」`,
         cancelLabel: '取消',
       });
       if (!ok) return;
     }
 
     if (pausedShopIds.includes(effectiveShopId)) {
-      toast.warning(
-        `「${targetShop?.name || '目标店'}」队列当前已暂停，任务将先排队等待恢复`,
-      );
+      toast.warning(`「${targetShop?.name || '目标店'}」队列已暂停，任务将先排队等待恢复`);
     }
 
     if (isSingle) setPushingRowId(runnable[0].id);
@@ -389,7 +609,7 @@ export function WorkbenchPage({
       if (!ids) setSelectedIds(new Set());
       await onRefresh();
       toast.success(
-        `已将 ${runnable.length} 款商品加入「${targetShop?.name || '目标店铺'}」草稿箱队列`,
+        `已将 ${runnable.length} 款商品加入「${targetShop?.name || '目标店铺'}」草稿队列`,
       );
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err));
@@ -399,19 +619,135 @@ export function WorkbenchPage({
     }
   };
 
-  const handleBatchAssignShop = async (shopId: string) => {
-    if (!shopId || selectedIds.size === 0) return;
+  // 统一批量修改：计算影响预览（涉及款数、隐藏勾选项、SKU 数、价格变化范围）再点击「确认应用」
+  const batchPreview = useMemo(() => {
+    const count = selectedProducts.length;
+    const totalSkus = selectedProducts.reduce(
+      (sum, p) => sum + p.skus.filter((s) => s.enabled).length,
+      0,
+    );
+    let ready = false;
+    let headline = '';
+    let detail = '';
+
+    if (batchKind === 'shop') {
+      ready = Boolean(batchShopValue);
+      const label =
+        batchShopValue === '__clear__'
+          ? '未指定店铺'
+          : shopMap.get(batchShopValue)?.name || '';
+      headline = ready ? `即将为 ${count} 款商品更换目标店铺为「${label}」` : '请选择目标店铺';
+      detail = `涉及 ${totalSkus} 条启用规格${hiddenSelectedCount > 0 ? `（含 ${hiddenSelectedCount} 款在其他筛选中）` : ''}`;
+    } else if (batchKind === 'template') {
+      ready = Boolean(batchTemplateValue);
+      const tpl = templateMap.get(batchTemplateValue);
+      headline = ready
+        ? `即将为 ${count} 款商品套用商品模板「${tpl?.name || ''}」`
+        : '请选择商品模板';
+      detail = `将重算规格与价格（${batchPreserveTitle ? '保留现有标题' : '按模板重写标题'}）· 涉及 ${totalSkus} 条 SKU`;
+    } else if (batchKind === 'price_delta') {
+      const delta = Number(batchPriceDelta);
+      ready = batchPriceDelta.trim() !== '' && Number.isFinite(delta) && delta !== 0;
+      headline = ready
+        ? `即将为 ${count} 款商品批量${delta > 0 ? '涨价' : '降价'} ${delta > 0 ? '+' : '-'}¥${Math.abs(delta).toFixed(2)}`
+        : '请输入涨/降价金额（例如 +2 或 -1.5）';
+      detail = `涉及 ${totalSkus} 条启用 SKU，单买价同步保持原差价`;
+    } else if (batchKind === 'attr_tpl') {
+      ready = Boolean(batchSubTplValue);
+      const tpl = attributeTemplates.find((a) => a.id === batchSubTplValue);
+      headline = ready ? `即将为 ${count} 款商品套用属性模板「${tpl?.name || ''}」` : '请选择属性模板';
+      detail = `仅更新商品属性设置，不改动标题与价格`;
+    } else if (batchKind === 'color_tpl') {
+      ready = Boolean(batchSubTplValue);
+      const tpl = colorTemplates.find((c) => c.id === batchSubTplValue);
+      headline = ready ? `即将为 ${count} 款商品套用颜色模板「${tpl?.name || ''}」` : '请选择颜色模板';
+      detail = `将按颜色模板匹配并重新生成款式与 SKU（保留现有标题）`;
+    } else if (batchKind === 'price_tpl') {
+      ready = Boolean(batchSubTplValue);
+      const tpl = priceTemplates.find((p) => p.id === batchSubTplValue);
+      let minDiff = Infinity;
+      let maxDiff = -Infinity;
+      if (tpl) {
+        for (const p of selectedProducts) {
+          const oldMin = getProductPriceRange(p).min;
+          const nextBase = explainBaseGroupPrice({
+            template: p.templateId ? templateMap.get(p.templateId) : null,
+            priceTemplate: tpl,
+            costPrice: p.costPrice,
+          }).basePrice;
+          if (oldMin > 0) {
+            const diff = Math.round((nextBase - oldMin) * 100) / 100;
+            minDiff = Math.min(minDiff, diff);
+            maxDiff = Math.max(maxDiff, diff);
+          }
+        }
+      }
+      const rangeStr =
+        Number.isFinite(minDiff) && Number.isFinite(maxDiff)
+          ? `，基准价变化约 ${minDiff >= 0 ? '+' : '-'}¥${Math.abs(minDiff).toFixed(2)} 至 ${maxDiff >= 0 ? '+' : '-'}¥${Math.abs(maxDiff).toFixed(2)}`
+          : '';
+      headline = ready
+        ? `即将为 ${count} 款商品重新计算价格（${tpl?.name || ''}）`
+        : '请选择价格模板';
+      detail = `涉及 ${totalSkus} 条 SKU${rangeStr}`;
+    }
+
+    return { count, totalSkus, ready, headline, detail };
+  }, [
+    selectedProducts,
+    batchKind,
+    batchShopValue,
+    batchTemplateValue,
+    batchSubTplValue,
+    batchPriceDelta,
+    batchPreserveTitle,
+    hiddenSelectedCount,
+    shopMap,
+    templateMap,
+    attributeTemplates,
+    colorTemplates,
+    priceTemplates,
+  ]);
+
+  const handleConfirmBatchModify = async () => {
+    if (!batchPreview.ready || selectedIds.size === 0) return;
+    const snapshot = structuredClone(selectedProducts);
     setBatchBusy(true);
     try {
-      const nextShopId = shopId === '__clear__' ? null : shopId;
-      const res = await api.batchUpdateProducts({
+      const payload: Parameters<typeof api.batchUpdateProducts>[0] = {
         ids: Array.from(selectedIds),
-        targetShopId: nextShopId,
-      });
+        preserveCustomTitle: true,
+      };
+      if (batchKind === 'shop') {
+        payload.targetShopId = batchShopValue === '__clear__' ? null : batchShopValue;
+      } else if (batchKind === 'template') {
+        payload.templateId = batchTemplateValue;
+        payload.preserveCustomTitle = batchPreserveTitle;
+      } else if (batchKind === 'price_delta') {
+        payload.priceDelta = Number(batchPriceDelta);
+      } else if (batchKind === 'attr_tpl') {
+        payload.attributeTemplateId = batchSubTplValue;
+      } else if (batchKind === 'color_tpl') {
+        payload.colorTemplateId = batchSubTplValue;
+      } else if (batchKind === 'price_tpl') {
+        payload.priceTemplateId = batchSubTplValue;
+      }
+
+      const res = await api.batchUpdateProducts(payload);
       await onRefresh();
-      const label = nextShopId ? shopMap.get(nextShopId)?.name || '目标店' : '未指定';
-      toast.success(`已将 ${res.updatedCount} 款商品目标店铺改为「${label}」`);
-      setBatchShopId('');
+      setBatchEditorOpen(false);
+      setBatchShopValue('');
+      setBatchTemplateValue('');
+      setBatchSubTplValue('');
+      setBatchPriceDelta('');
+
+      const actionDesc =
+        batchKind === 'shop'
+          ? '目标店铺'
+          : batchKind === 'price_delta' || batchKind === 'price_tpl'
+            ? '价格'
+            : '模板设置';
+      showUndoToast(`已更新 ${res.updatedCount} 款商品的${actionDesc}`, snapshot);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err));
     } finally {
@@ -419,31 +755,29 @@ export function WorkbenchPage({
     }
   };
 
-  const handleBatchApplyTemplate = async () => {
-    if (!batchTemplateId || selectedIds.size === 0) return;
-    const tpl = templateMap.get(batchTemplateId);
-    const ok = await confirm({
-      title: '批量更换模板确认',
-      description: `将为已选 ${selectedIds.size} 款商品套用「${tpl?.name || ''}」并按新模板重算 SKU 定价${preserveTitleOnBatch ? '（保留原有标题）' : '（同时重写商品标题）'}，确定继续？`,
-      confirmLabel: '确认重算',
-      cancelLabel: '取消',
-    });
-    if (!ok) return;
-
-    setBatchBusy(true);
+  const handleApproveReview = async (item: ProductItem) => {
+    setApprovingId(item.id);
     try {
-      const res = await api.batchUpdateProducts({
-        ids: Array.from(selectedIds),
-        templateId: batchTemplateId,
-        preserveCustomTitle: preserveTitleOnBatch,
-      });
+      await api.approveReviewProduct(item.id);
       await onRefresh();
-      setBatchTemplateId('');
-      toast.success(`已为 ${res.updatedCount} 款商品套用模板并重算 SKU`);
+      toast.success(`已确认复核并单独放行「${item.styleCode}」`);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err));
     } finally {
-      setBatchBusy(false);
+      setApprovingId(null);
+    }
+  };
+
+  const handleConfirmVerified = async (item: ProductItem) => {
+    setApprovingId(item.id);
+    try {
+      await api.confirmVerifiedProduct(item.id);
+      await onRefresh();
+      toast.success(`已将「${item.styleCode}」标记为已存草稿`);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err));
+    } finally {
+      setApprovingId(null);
     }
   };
 
@@ -452,7 +786,7 @@ export function WorkbenchPage({
     try {
       const cloned = await api.cloneProduct(item.id);
       await onRefresh();
-      toast.success(`已克隆副本「${cloned.styleCode}」，可切换店铺或微调后推送`);
+      toast.success(`已复制副本「${cloned.styleCode}」`);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err));
     } finally {
@@ -463,13 +797,13 @@ export function WorkbenchPage({
   const handleDeleteOne = async (item: ProductItem) => {
     const ok = await confirm({
       title: `移除「${item.styleCode} ${item.name}」？`,
-      description:
-        '移除后将删除该商品的 SKU 配置与自动合规缓存图（不会删除您本地磁盘里的原图文件夹）。',
+      description: '移除后将从工作台删除该记录（不会删除您电脑里的本地原图）。',
       confirmLabel: '确认移除',
       cancelLabel: '保留',
       tone: 'danger',
     });
     if (!ok) return;
+    const snapshot = [structuredClone(item)];
     try {
       await api.deleteProduct(item.id);
       setSelectedIds((prev) => {
@@ -478,7 +812,7 @@ export function WorkbenchPage({
         return next;
       });
       await onRefresh();
-      toast.success(`已移除「${item.styleCode}」`);
+      showUndoToast(`已移除「${item.styleCode}」`, snapshot);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err));
     }
@@ -489,19 +823,19 @@ export function WorkbenchPage({
     const count = selectedIds.size;
     const ok = await confirm({
       title: `批量移除 ${count} 款商品？`,
-      description:
-        '移除后将清空这些商品在看板中的 SKU 配置与自动合规缓存图，不会删除本地磁盘原图文件。',
-      confirmLabel: `确认移除 ${count} 项`,
+      description: '将从工作台移除所选商品（不会删除电脑本地原图文件，移除后可立即撤销）。',
+      confirmLabel: `确认移除 ${count} 款`,
       cancelLabel: '取消',
       tone: 'danger',
     });
     if (!ok) return;
+    const snapshot = structuredClone(selectedProducts);
     setBatchBusy(true);
     try {
       await api.batchDeleteProducts(Array.from(selectedIds));
       setSelectedIds(new Set());
       await onRefresh();
-      toast.success(`已批量移除 ${count} 款商品`);
+      showUndoToast(`已移除 ${count} 款商品`, snapshot);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err));
     } finally {
@@ -511,7 +845,7 @@ export function WorkbenchPage({
 
   const handleExportExcel = () => {
     if (IS_DEMO_MODE) {
-      toast.info('在线演示版暂不导出 .xlsx 文件，本地运行 npm start 后可直接下载');
+      toast.info('在线演示版不支持导出 Excel 文件，本地运行后可直接下载');
       return;
     }
     window.open('/api/export/products-xlsx', '_blank');
@@ -523,210 +857,410 @@ export function WorkbenchPage({
         ? filtered.filter((p) => selectedIds.has(p.id)).map((p) => p.id)
         : filtered.map((p) => p.id);
     if (ids.length === 0) return;
+    markReviewedOnce();
     setFocusSnapshotIds(ids);
   };
 
+  const handleOpenDetailTracked = (item: ProductItem) => {
+    markReviewedOnce();
+    onOpenDetail(item);
+  };
+
   const focusCount = filteredSelectedCount > 0 ? filteredSelectedCount : filtered.length;
-  const totalBase = Math.max(1, stats.total);
+
+  const statusTabs: Array<{
+    key: WorkbenchFilterKey;
+    label: string;
+    count: number;
+    tone?: 'warn' | 'danger';
+  }> = [
+    { key: 'all', label: '全部', count: stats.total },
+    { key: 'draft_pending', label: '待完善', count: stats.pending },
+    {
+      key: 'paused_review',
+      label: '待复核',
+      count: stats.review,
+      tone: stats.review > 0 ? 'warn' : undefined,
+    },
+    { key: 'ready', label: '可提交', count: stats.ready },
+    { key: 'in_progress', label: '处理中', count: stats.inProgress },
+    {
+      key: 'pending_verify',
+      label: '待核实',
+      count: stats.verify,
+      tone: stats.verify > 0 ? 'warn' : undefined,
+    },
+    { key: 'draft_saved', label: '已存草稿', count: stats.saved },
+    ...(stats.failed > 0
+      ? [
+          {
+            key: 'failed' as const,
+            label: '保存失败',
+            count: stats.failed,
+            tone: 'danger' as const,
+          },
+        ]
+      : []),
+  ];
+
+  // 简短状态副说明，避免只靠颜色传达问题
+  const getStatusSubNote = (item: ProductItem, report: PreflightReport) => {
+    const st = getEffectiveStatus(item);
+    if (st === 'pending_verify') {
+      return {
+        text: item.lastError?.includes('规格')
+          ? '规格报价待核对'
+          : '未收到保存回执',
+        cls: 'text-[#995005]',
+      };
+    }
+    if (st === 'paused_review') {
+      return { text: '请核对适用机型', cls: 'text-[#995005]' };
+    }
+    if (st === 'failed' || st === 'paused_auth') {
+      return {
+        text: item.lastError || '需查看原因并重试',
+        cls: 'text-[#b42318]',
+      };
+    }
+    if (report.errors.length > 0) {
+      return { text: report.errors[0], cls: 'text-[#b42318]' };
+    }
+    if (item.detailImages.length === 0) {
+      return { text: '缺详情图', cls: 'text-[#995005]' };
+    }
+    if (item.imageCheckSummary.fixed > 0) {
+      return {
+        text: `已修图 ${item.imageCheckSummary.fixed} 张`,
+        cls: 'text-[#54657a]',
+      };
+    }
+    return { text: '素材齐全', cls: 'text-[#54657a]' };
+  };
+
+  const onboardingSteps = useMemo(() => {
+    const step1Done = products.length > 0;
+    const step2Done = hasReviewedOnce;
+    const step3Done = stats.saved > 0 || stats.verify > 0;
+    const step4Done =
+      !isMockMode || shops.some((s) => Boolean(s.workbenchWindowTitle));
+    return [
+      {
+        id: 'import',
+        label: '1. 导入商品素材',
+        done: step1Done,
+        onClick: onGoImport,
+      },
+      {
+        id: 'review',
+        label: '2. 专注审款核对',
+        done: step2Done,
+        onClick: () => {
+          if (filtered.length > 0) openFocusReview();
+          else onGoImport();
+        },
+      },
+      {
+        id: 'draft',
+        label: '3. 试存一次草稿',
+        done: step3Done,
+        onClick: () => {
+          if (filteredReadyIds.length > 0) {
+            setSelectedIds(new Set([filteredReadyIds[0]]));
+            toast.info('已为你勾选第 1 款可提交商品，点击底部红色「加入草稿队列」即可体验');
+          } else if (products[0]) {
+            handleOpenDetailTracked(products[0]);
+          } else {
+            onGoImport();
+          }
+        },
+      },
+      {
+        id: 'shop',
+        label: '4. 绑定店铺窗口',
+        done: step4Done,
+        onClick: onJumpToLogs,
+      },
+    ];
+  }, [
+    products,
+    hasReviewedOnce,
+    stats.saved,
+    stats.verify,
+    isMockMode,
+    shops,
+    filtered.length,
+    filteredReadyIds,
+    onGoImport,
+    onJumpToLogs,
+    toast,
+  ]);
+  const completedOnboardingCount = onboardingSteps.filter((s) => s.done).length;
 
   return (
-    <div className="space-y-4">
-      {/* Unified Interactive KPI Filter Strip (replaces duplicate KPI + status pill rows) */}
-      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
-        <StatTile
-          label="全部链接"
-          value={stats.total}
-          ratio={1}
-          active={statusFilter === 'all'}
-          valueCls="text-slate-900"
-          barCls="bg-slate-800"
-          ringCls="ring-slate-900/20"
-          onClick={() => setStatusFilter('all')}
-        />
-        <StatTile
-          label="待整理"
-          value={stats.pending}
-          ratio={stats.pending / totalBase}
-          active={statusFilter === 'draft_pending'}
-          valueCls={stats.pending > 0 ? 'text-slate-700' : 'text-slate-400'}
-          barCls="bg-slate-400"
-          ringCls="ring-slate-400/40"
-          onClick={() => setStatusFilter('draft_pending')}
-        />
-        <StatTile
-          label="已就绪"
-          value={stats.ready}
-          ratio={stats.ready / totalBase}
-          active={statusFilter === 'ready'}
-          valueCls="text-sky-600"
-          barCls="bg-sky-500"
-          ringCls="ring-sky-500/35"
-          onClick={() => setStatusFilter('ready')}
-        />
-        <StatTile
-          label="排队 / 填表中"
-          value={stats.inProgress}
-          ratio={stats.inProgress / totalBase}
-          active={statusFilter === 'in_progress'}
-          valueCls={stats.inProgress > 0 ? 'text-indigo-600' : 'text-slate-400'}
-          barCls="bg-indigo-500"
-          ringCls="ring-indigo-500/35"
-          onClick={() => setStatusFilter('in_progress')}
-        />
-        <StatTile
-          label="已入草稿箱"
-          value={stats.saved}
-          ratio={stats.saved / totalBase}
-          active={statusFilter === 'draft_saved'}
-          valueCls="text-emerald-600"
-          barCls="bg-emerald-500"
-          ringCls="ring-emerald-500/35"
-          onClick={() => setStatusFilter('draft_saved')}
-        />
-        <StatTile
-          label="异常 / 待验证"
-          value={stats.attention}
-          ratio={stats.attention / totalBase}
-          active={statusFilter === 'attention'}
-          valueCls={stats.attention > 0 ? 'text-rose-600' : 'text-slate-400'}
-          barCls="bg-rose-500"
-          ringCls="ring-rose-500/40"
-          alert={stats.attention > 0}
-          onClick={() => setStatusFilter('attention')}
-        />
+    <div className="space-y-3">
+      {/* 紧凑单行新手起步清单（随时可收起，不挤占首屏商品列表） */}
+      {showOnboardingBar && (
+        <div className="rounded-xl bg-white border border-[#dce3ea] px-3.5 py-2 flex flex-wrap items-center justify-between gap-2 text-xs shadow-[0_1px_2px_rgba(19,40,68,0.03)]">
+          <div className="flex flex-wrap items-center gap-2 min-w-0">
+            <span className="inline-flex items-center gap-1.5 font-semibold text-[#182336] shrink-0">
+              <Compass className="w-3.5 h-3.5 text-[#c52b22]" />
+              新手起步 ({completedOnboardingCount}/{onboardingSteps.length})
+            </span>
+            <div className="flex flex-wrap items-center gap-1.5">
+              {onboardingSteps.map((st) => (
+                <button
+                  key={st.id}
+                  type="button"
+                  onClick={st.onClick}
+                  className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md border transition-colors ${
+                    st.done
+                      ? 'bg-[#e3f6ee]/75 border-[#bee9d7] text-[#09694c] font-medium'
+                      : 'bg-[#f4f6f9] border-[#dce3ea] text-[#182336] hover:border-[#26598b] hover:bg-[#f2f7fe] font-medium'
+                  }`}
+                >
+                  {st.done && <CheckCircle2 className="w-3 h-3 shrink-0" />}
+                  {st.label}
+                </button>
+              ))}
+            </div>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            {onOpenGuide && (
+              <button
+                type="button"
+                onClick={onOpenGuide}
+                className="text-[#215b97] font-semibold hover:underline"
+              >
+                图文教程
+              </button>
+            )}
+            {onDismissOnboardingBar && (
+              <button
+                type="button"
+                onClick={onDismissOnboardingBar}
+                className="p-1 rounded text-[#54657a] hover:text-[#182336] hover:bg-slate-100"
+                title="收起新手起步清单"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* 1. 一行带数量的状态筛选标签栏（替代大面积统计卡片，最大化首屏商品行数） */}
+      <div className="flex items-center justify-between gap-3 border-b border-[#dfe4ea] overflow-x-auto">
+        <div className="flex items-center gap-5 max-[1080px]:gap-3.5 shrink-0">
+          {statusTabs.map((t) => {
+            const active = statusFilter === t.key;
+            return (
+              <button
+                key={t.key}
+                type="button"
+                onClick={() => setStatusFilter(t.key)}
+                className={`relative h-11 inline-flex items-center gap-1.5 text-[14px] max-[1080px]:text-[13px] whitespace-nowrap transition-colors ${
+                  active
+                    ? 'text-[#182336] font-semibold'
+                    : 'text-[#54657a] hover:text-[#182336] font-medium'
+                }`}
+              >
+                <span>{t.label}</span>
+                <em
+                  className={`not-italic text-[13px] font-semibold tabular-nums ${
+                    t.tone === 'danger'
+                      ? 'text-[#c52b22]'
+                      : t.tone === 'warn'
+                        ? 'text-[#995005]'
+                        : active
+                          ? 'text-[#182336]'
+                          : 'text-[#54657a]'
+                  }`}
+                >
+                  {t.count}
+                </em>
+                {active && (
+                  <span className="absolute left-0 right-0 bottom-0 h-[3px] rounded-t-full bg-[#c52b22]" />
+                )}
+              </button>
+            );
+          })}
+        </div>
+
+        {statusFilter === 'attention' && (
+          <div className="flex items-center gap-2 text-xs text-[#995005] bg-[#fff2cf] px-2.5 py-1 rounded-md shrink-0 mb-1">
+            <span>仅看待处理的 {stats.attention} 款</span>
+            <button
+              type="button"
+              onClick={() => setStatusFilter('all')}
+              className="underline font-semibold"
+            >
+              查看全部
+            </button>
+          </div>
+        )}
       </div>
 
-      {/* Clean Single-Row Toolbar */}
-      <div className="card-surface px-4 py-3 flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-2">
+      {/* 2. 单行清爽工具栏 */}
+      <div className="flex items-center justify-between gap-2.5 flex-wrap">
+        <div className="flex items-center gap-2 min-w-0 flex-wrap">
           <div className="relative">
-            <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <Search className="w-4 h-4 text-[#54657a] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
             <input
               ref={searchRef}
               type="text"
-              placeholder="搜索款号 / 名称 / 标题 ( / )"
+              placeholder="搜索款号或标题"
               value={keyword}
               onChange={(e) => setKeyword(e.target.value)}
-              className="input-base pl-8 pr-7 py-1.5 text-xs w-60 bg-slate-50/70 focus:bg-white"
+              className="input-base h-9 pl-9 pr-8 text-[13px] w-[220px] max-[1080px]:w-[185px]"
             />
-            {keyword && (
+            {keyword ? (
               <button
                 type="button"
                 onClick={() => setKeyword('')}
-                className="absolute right-2 top-1/2 -translate-y-1/2 p-0.5 rounded text-slate-400 hover:text-slate-700"
+                className="absolute right-2.5 top-1/2 -translate-y-1/2 p-0.5 rounded text-[#54657a] hover:text-[#182336]"
                 title="清空搜索 (Esc)"
               >
                 <X className="w-3.5 h-3.5" />
               </button>
+            ) : (
+              <kbd className="absolute right-2.5 top-1/2 -translate-y-1/2 text-xs font-mono text-[#6b7c93] pointer-events-none">
+                /
+              </kbd>
             )}
           </div>
 
           <select
             value={shopFilter}
             onChange={(e) => setShopFilter(e.target.value)}
-            className="select-base pl-3 py-1.5 text-xs"
+            className="select-base h-9 pl-3 text-[13px]"
           >
             <option value="all">全部店铺</option>
             {shops.map((s) => (
               <option key={s.id} value={s.id}>
-                仅看：{s.name}
+                {s.name}
               </option>
             ))}
-            <option value="__unbound__">仅看：未指定店铺</option>
+            <option value="__unbound__">未指定店铺</option>
           </select>
 
           <select
             value={sortKey}
             onChange={(e) => setSortKey(e.target.value as SortKey)}
-            className="select-base pl-3 py-1.5 text-xs"
-            title="列表排序方式"
+            className="select-base h-9 pl-3 text-[13px] max-[1080px]:hidden"
+            title="排序方式"
           >
-            <option value="updated">按最近更新</option>
-            <option value="styleCode">按款号排序</option>
+            <option value="updated">最近更新</option>
+            <option value="styleCode">款号排序</option>
             <option value="price_asc">拼单价从低到高</option>
             <option value="price_desc">拼单价从高到低</option>
-            <option value="sku_desc">SKU 数从多到少</option>
+            <option value="sku_desc">规格数从多到少</option>
           </select>
-
-          {filteredReadyIds.length > 0 && (
-            <button
-              type="button"
-              onClick={selectAllReady}
-              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-sky-50 text-sky-700 border border-sky-200/70 hover:bg-sky-100 text-xs font-medium transition-colors"
-            >
-              <CheckCheck className="w-3.5 h-3.5" />
-              勾选已就绪 ({filteredReadyIds.length})
-            </button>
-          )}
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="inline-flex items-center rounded-xl border border-slate-900/12 bg-slate-100/70 p-0.5">
-            <button
-              type="button"
-              onClick={() => setViewMode('table')}
-              className={`p-1.5 rounded-lg transition-colors ${
-                viewMode === 'table'
-                  ? 'bg-white text-slate-900 shadow-2xs'
-                  : 'text-slate-500 hover:text-slate-800'
-              }`}
-              title="表格视图"
-            >
-              <List className="w-3.5 h-3.5" />
-            </button>
-            <button
-              type="button"
-              onClick={() => setViewMode('grid')}
-              className={`p-1.5 rounded-lg transition-colors ${
-                viewMode === 'grid'
-                  ? 'bg-white text-slate-900 shadow-2xs'
-                  : 'text-slate-500 hover:text-slate-800'
-              }`}
-              title="画廊卡片视图"
-            >
-              <LayoutGrid className="w-3.5 h-3.5" />
-            </button>
-          </div>
-
-          {products.length > 0 && (
-            <button
-              type="button"
-              onClick={handleExportExcel}
-              className="btn-secondary inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium"
-              title="导出商品汇总与 SKU 报价明细 Excel"
-            >
-              <Download className="w-3.5 h-3.5" />
-              导出表格
-            </button>
-          )}
-
+        <div className="flex items-center gap-2 shrink-0">
           <button
             type="button"
             onClick={openFocusReview}
             disabled={focusCount === 0}
-            className="btn-secondary inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl text-xs font-semibold disabled:opacity-40"
-            title="全屏键盘流逐款精修主图、标题与价格"
+            className="btn-secondary h-9 px-3 rounded-lg text-[13px] font-medium inline-flex items-center gap-1.5 disabled:opacity-45"
+            title="键盘流逐款连续审核图片、标题与价格"
           >
-            <Focus className="w-3.5 h-3.5 text-[#e02e24]" />
+            <Focus className="w-4 h-4 text-[#54657a]" />
             专注审款 ({focusCount})
           </button>
 
-          <button
-            type="button"
-            onClick={onGoImport}
-            className="btn-primary inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl text-xs font-semibold"
-          >
-            <FolderPlus className="w-3.5 h-3.5" />
-            导入素材
-          </button>
+          {/* 更多操作收口菜单 */}
+          <div className="relative">
+            <button
+              type="button"
+              onClick={() => setMoreMenuOpen((v) => !v)}
+              className="btn-secondary h-9 w-9 rounded-lg inline-flex items-center justify-center"
+              title="更多视图与导出选项"
+              aria-label="更多操作"
+            >
+              <MoreHorizontal className="w-4 h-4 text-[#182336]" />
+            </button>
+            {moreMenuOpen && (
+              <div
+                onMouseLeave={() => setMoreMenuOpen(false)}
+                className="absolute right-0 mt-1.5 w-48 modal-surface p-1.5 z-30 space-y-0.5 text-[13px] animate-pop-in"
+              >
+                <button
+                  type="button"
+                  onClick={() => {
+                    setViewMode(viewMode === 'table' ? 'grid' : 'table');
+                    setMoreMenuOpen(false);
+                  }}
+                  className="w-full px-3 py-2 rounded-lg text-left hover:bg-[#f4f6f9] flex items-center gap-2 text-[#182336]"
+                >
+                  {viewMode === 'table' ? (
+                    <>
+                      <LayoutGrid className="w-4 h-4 text-[#54657a]" />
+                      切换为画廊卡片视图
+                    </>
+                  ) : (
+                    <>
+                      <List className="w-4 h-4 text-[#54657a]" />
+                      切换为列表视图
+                    </>
+                  )}
+                </button>
+                {filteredReadyIds.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      selectAllReady();
+                      setMoreMenuOpen(false);
+                    }}
+                    className="w-full px-3 py-2 rounded-lg text-left hover:bg-[#f4f6f9] flex items-center gap-2 text-[#182336]"
+                  >
+                    <CheckCheck className="w-4 h-4 text-[#145f9a]" />
+                    勾选全部可提交 ({filteredReadyIds.length})
+                  </button>
+                )}
+                {products.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      handleExportExcel();
+                      setMoreMenuOpen(false);
+                    }}
+                    className="w-full px-3 py-2 rounded-lg text-left hover:bg-[#f4f6f9] flex items-center gap-2 text-[#182336]"
+                  >
+                    <Download className="w-4 h-4 text-[#54657a]" />
+                    导出表格 (.xlsx)
+                  </button>
+                )}
+                <div className="my-1 border-t border-[#e7ebf0] min-[1081px]:hidden" />
+                <div className="px-2 py-1 min-[1081px]:hidden">
+                  <div className="text-xs text-[#54657a] mb-1">排序方式</div>
+                  <select
+                    value={sortKey}
+                    onChange={(e) => {
+                      setSortKey(e.target.value as SortKey);
+                      setMoreMenuOpen(false);
+                    }}
+                    className="select-base w-full h-8 pl-2 text-xs"
+                  >
+                    <option value="updated">最近更新</option>
+                    <option value="styleCode">款号排序</option>
+                    <option value="price_asc">拼单价从低到高</option>
+                    <option value="price_desc">拼单价从高到低</option>
+                    <option value="sku_desc">规格数从多到少</option>
+                  </select>
+                </div>
+              </div>
+            )}
+          </div>
         </div>
       </div>
 
-      {/* Product List or Grid */}
+      {/* 3. 商品列表 / 画廊视图（6 列高密度响应式布局，960px 零溢出） */}
       {filtered.length === 0 ? (
         <div className="card-surface py-16 text-center space-y-3">
-          <div className="text-slate-500 text-sm">
-            暂无符合条件的手机壳待上架链接
+          <div className="text-[#54657a] text-[14px]">
+            当前筛选条件下暂无商品
           </div>
           <div className="flex items-center justify-center gap-2">
             {(statusFilter !== 'all' || shopFilter !== 'all' || keyword) && (
@@ -737,37 +1271,32 @@ export function WorkbenchPage({
                   setShopFilter('all');
                   setKeyword('');
                 }}
-                className="btn-secondary px-4 py-2 rounded-xl text-xs font-medium"
+                className="btn-secondary h-9 px-4 rounded-lg text-[13px] font-medium"
               >
-                清除全部筛选条件
+                查看全部商品
               </button>
             )}
             <button
               type="button"
               onClick={onGoImport}
-              className="btn-dark inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-medium"
+              className="btn-primary h-9 px-4 rounded-lg text-[13px] font-semibold inline-flex items-center gap-1.5"
             >
               <FolderPlus className="w-4 h-4" />
-              前往素材导入中心
+              导入素材
             </button>
           </div>
         </div>
       ) : viewMode === 'grid' ? (
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3.5">
           {filtered.map((item) => {
             const thumb =
-              item.mainImages[0]?.processedPath ||
-              item.mainImages[0]?.originalPath;
+              item.mainImages[0]?.processedPath || item.mainImages[0]?.originalPath;
             const checked = selectedIds.has(item.id);
             const range = getProductPriceRange(item);
             const report = preflightMap.get(item.id)!;
-            const shop = item.targetShopId
-              ? shopMap.get(item.targetShopId)
-              : undefined;
-            const isBusy =
-              item.status === 'queued' || item.status === 'running';
-            const unverified =
-              item.status === 'draft_saved' && Boolean(item.lastError);
+            const shop = item.targetShopId ? shopMap.get(item.targetShopId) : undefined;
+            const st = getEffectiveStatus(item);
+            const hasPriceAnomaly = report.invertedPriceSkuIds.size > 0;
 
             return (
               <div
@@ -776,13 +1305,13 @@ export function WorkbenchPage({
                   if (el) rowRefs.current.set(item.id, el);
                   else rowRefs.current.delete(item.id);
                 }}
-                className={`card-surface overflow-hidden flex flex-col transition-all hover:-translate-y-0.5 ${
-                  checked ? 'ring-2 ring-[#e02e24]/45' : ''
+                className={`card-surface overflow-hidden flex flex-col transition-all ${
+                  checked ? 'ring-2 ring-[#26598b]/45 bg-[#f2f7fe]/40' : ''
                 }`}
               >
                 <div
                   onClick={() => onOpenDetail(item)}
-                  className="relative aspect-square bg-slate-50 border-b border-slate-100 p-3 flex items-center justify-center cursor-pointer group"
+                  className="relative aspect-square bg-[#f8fafc] border-b border-[#e7ebf0] p-3 flex items-center justify-center cursor-pointer group"
                 >
                   {thumb ? (
                     <img
@@ -791,7 +1320,7 @@ export function WorkbenchPage({
                       className="w-full h-full object-contain rounded-lg transition-transform duration-200 group-hover:scale-[1.03]"
                     />
                   ) : (
-                    <span className="text-xs text-slate-400">无主图</span>
+                    <span className="text-xs text-[#54657a]">缺少主图</span>
                   )}
                   <div className="absolute top-3 left-3">
                     <AppCheckbox
@@ -801,88 +1330,50 @@ export function WorkbenchPage({
                     />
                   </div>
                   <div className="absolute top-3 right-3">
-                    <ProductStatusBadge
-                      status={item.status}
-                      unverified={unverified}
-                    />
+                    <ProductStatusBadge status={st} />
                   </div>
-                  {item.mainImages.length > 1 && (
-                    <span className="absolute bottom-2.5 right-2.5 px-2 py-0.5 rounded-md bg-slate-900/75 text-white text-xs font-medium tabular-nums">
-                      {item.mainImages.length} 图
-                    </span>
-                  )}
                 </div>
 
                 <div className="p-3.5 flex-1 flex flex-col gap-2">
-                  <div className="flex items-center justify-between gap-2 text-xs">
-                    <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 font-mono font-semibold">
-                      {item.styleCode}
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[14px] font-semibold text-[#182336] truncate">
+                      {item.name}
                     </span>
-                    <span className="text-slate-500 truncate">
-                      {shop?.name || '按工具栏店铺'}
+                    <span className="text-xs font-mono text-[#54657a] shrink-0">
+                      {item.styleCode}
                     </span>
                   </div>
                   <button
                     type="button"
                     onClick={() => onOpenDetail(item)}
-                    className="text-left text-[13px] font-medium text-slate-900 hover:text-[#e02e24] line-clamp-2 leading-snug"
+                    className="text-left text-[13px] text-[#54657a] hover:text-[#182336] line-clamp-2 leading-snug"
                   >
                     {item.title}
                   </button>
-                  {(report.errors.length > 0 || report.warnings.length > 0) && (
-                    <PreflightChips report={report} />
-                  )}
-                  <div className="mt-auto pt-2 border-t border-slate-100 flex items-center justify-between gap-2">
+                  <div className="mt-auto pt-2.5 border-t border-[#e7ebf0] flex items-center justify-between gap-2">
                     <div className="tabular-nums">
-                      <div className="text-sm font-bold text-[#e02e24]">
+                      <div
+                        className={`text-[14px] font-bold ${
+                          hasPriceAnomaly ? 'text-[#c52b22]' : 'text-[#182336]'
+                        }`}
+                      >
                         {range.hasPrice
                           ? range.min === range.max
                             ? `¥${range.min}`
-                            : `¥${range.min} ~ ¥${range.max}`
+                            : `¥${range.min} – ${range.max}`
                           : '--'}
                       </div>
-                      <div className="text-xs text-slate-500">
-                        {item.variants.filter((v) => v.enabled).length} 款 · {range.activeCount} SKU
+                      <div className="text-xs text-[#54657a]">
+                        {shop?.name || '未指定店铺'}
                       </div>
                     </div>
-                    <div className="flex items-center gap-1">
-                      <button
-                        type="button"
-                        onClick={() => void handleCloneOne(item)}
-                        disabled={cloningId === item.id}
-                        className="p-1.5 rounded-lg text-slate-500 hover:text-slate-900 hover:bg-slate-100"
-                        title="克隆副本（一键铺到另一店铺）"
-                      >
-                        <CopyPlus className="w-3.5 h-3.5" />
-                      </button>
-                      {item.status === 'draft_saved' && item.pddDraftUrl ? (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            void onOpenDraft(item.targetShopId, item.pddDraftUrl)
-                          }
-                          className="btn-secondary inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium"
-                        >
-                          <ExternalLink className="w-3 h-3" />
-                          看草稿
-                        </button>
-                      ) : (
-                        <button
-                          type="button"
-                          disabled={isBusy || pushingRowId === item.id}
-                          onClick={() => void handlePush([item.id])}
-                          className="px-2.5 py-1.5 rounded-lg bg-rose-50 text-[#d4261c] border border-rose-200 text-xs font-semibold hover:bg-[#e02e24] hover:text-white disabled:opacity-45 transition-colors"
-                        >
-                          {pushingRowId === item.id
-                            ? '入队中'
-                            : item.status === 'running'
-                              ? '填表中'
-                              : item.status === 'queued'
-                                ? '排队中'
-                                : '推草稿'}
-                        </button>
-                      )}
-                    </div>
+                    <button
+                      type="button"
+                      onClick={() => onOpenDetail(item)}
+                      className="btn-secondary h-8 px-3 rounded-lg text-xs font-medium"
+                    >
+                      核对商品
+                    </button>
                   </div>
                 </div>
               </div>
@@ -891,454 +1382,658 @@ export function WorkbenchPage({
         </div>
       ) : (
         <div className="card-surface overflow-hidden">
-          <div className="overflow-x-auto">
-            <table className="w-full text-left border-collapse">
-              <thead className="bg-slate-50/90 border-b border-slate-200/80 text-xs font-semibold text-slate-600">
-                <tr>
-                  <th className="py-3 px-4 w-11">
-                    <AppCheckbox
-                      checked={allFilteredSelected}
-                      indeterminate={someFilteredSelected}
-                      onChange={toggleAll}
-                      title="全选 / 取消全选当前列表"
-                    />
-                  </th>
-                  <th className="py-3 px-3 min-w-[300px]">商品主图与标题</th>
-                  <th className="py-3 px-3 w-[150px]">套用模板</th>
-                  <th className="py-3 px-3 w-[165px]">规格与拼单价</th>
-                  <th className="py-3 px-3 w-[135px]">素材状态</th>
-                  <th className="py-3 px-3 w-[140px]">目标店铺</th>
-                  <th className="py-3 px-3 w-[125px]">状态</th>
-                  <th className="py-3 px-4 text-right w-[180px]">操作</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100 text-sm">
-                {filtered.map((item) => {
-                  const thumb =
-                    item.mainImages[0]?.processedPath ||
-                    item.mainImages[0]?.originalPath;
-                  const tpl = item.templateId
-                    ? templateMap.get(item.templateId)
-                    : undefined;
-                  const range = getProductPriceRange(item);
-                  const activeVariantCount = item.variants.filter(
-                    (v) => v.enabled,
-                  ).length;
-                  const modelCount = getDistinctModelCount(item);
-                  const shop = item.targetShopId
-                    ? shopMap.get(item.targetShopId)
-                    : undefined;
-                  const report = preflightMap.get(item.id)!;
-                  const isBusy =
-                    item.status === 'queued' || item.status === 'running';
-                  const isRowPushing = pushingRowId === item.id;
-                  const isHighlighted = highlightedId === item.id;
-                  const isChecked = selectedIds.has(item.id);
-                  const unverified =
-                    item.status === 'draft_saved' && Boolean(item.lastError);
+          {/* 表头（严格对齐 6 列，窄屏自适应零溢出） */}
+          <div className="grid grid-cols-[28px_minmax(220px,1fr)_148px_132px_124px_124px] max-[1080px]:grid-cols-[24px_minmax(180px,1fr)_122px_98px_94px_92px] items-center gap-3 max-[1080px]:gap-2.5 px-4 max-[1080px]:px-3 h-10 bg-[#f9fafc] border-b border-[#e7ebf0] text-xs font-medium text-[#54657a]">
+            <div>
+              <AppCheckbox
+                checked={allFilteredSelected}
+                indeterminate={someFilteredSelected}
+                onChange={toggleAll}
+                title="全选 / 取消全选当前列表"
+              />
+            </div>
+            <div>商品 / 款号</div>
+            <div>拼单价与规格</div>
+            <div>目标店铺</div>
+            <div>状态</div>
+            <div className="text-right">操作</div>
+          </div>
 
-                  return (
-                    <tr
-                      key={item.id}
-                      ref={(el) => {
-                        if (el) rowRefs.current.set(item.id, el);
-                        else rowRefs.current.delete(item.id);
+          {/* 商品行 */}
+          <div className="divide-y divide-[#e7ebf0]">
+            {filtered.map((item) => {
+              const thumb =
+                item.mainImages[0]?.processedPath || item.mainImages[0]?.originalPath;
+              const range = getProductPriceRange(item);
+              const activeVariantCount = item.variants.filter((v) => v.enabled).length;
+              const modelCount = getDistinctModelCount(item);
+              const shop = item.targetShopId ? shopMap.get(item.targetShopId) : undefined;
+              const report = preflightMap.get(item.id)!;
+              const st = getEffectiveStatus(item);
+              const isBusy = st === 'queued' || st === 'running';
+              const isRowPushing = pushingRowId === item.id;
+              const isHighlighted = highlightedId === item.id;
+              const isChecked = selectedIds.has(item.id);
+              const hasPriceAnomaly = report.invertedPriceSkuIds.size > 0;
+              const subNote = getStatusSubNote(item, report);
+              const lastTask = item.lastTaskId ? taskById.get(item.lastTaskId) : undefined;
+              const tpl = item.templateId ? templateMap.get(item.templateId) : undefined;
+              const priceTpl = item.priceTemplateId
+                ? priceTemplateMap.get(item.priceTemplateId)
+                : tpl?.priceTemplateId
+                  ? priceTemplateMap.get(tpl.priceTemplateId)
+                  : undefined;
+              const basePriceInfo = explainBaseGroupPrice({
+                template: tpl,
+                priceTemplate: priceTpl,
+                baseGroupPriceOverride: item.baseGroupPrice,
+                costPrice: item.costPrice,
+              });
+
+              return (
+                <div
+                  key={item.id}
+                  ref={(el) => {
+                    if (el) rowRefs.current.set(item.id, el);
+                    else rowRefs.current.delete(item.id);
+                  }}
+                  onClick={() => setHighlightedId(item.id)}
+                  className={`grid grid-cols-[28px_minmax(220px,1fr)_148px_132px_124px_124px] max-[1080px]:grid-cols-[24px_minmax(180px,1fr)_122px_98px_94px_92px] items-center gap-3 max-[1080px]:gap-2.5 px-4 max-[1080px]:px-3 min-h-[78px] max-[1080px]:min-h-[72px] py-2.5 transition-colors group ${
+                    isChecked
+                      ? 'bg-[#f2f7fe]'
+                      : isHighlighted
+                        ? 'bg-[#f7fafe]'
+                        : 'hover:bg-[#f9fbfd]'
+                  }`}
+                >
+                  {/* 1. 复选框 */}
+                  <div>
+                    <AppCheckbox
+                      checked={isChecked}
+                      onChange={() => toggleOne(item.id)}
+                      ariaLabel={`勾选 ${item.styleCode}`}
+                    />
+                  </div>
+
+                  {/* 2. 商品 / 款号：商品名加粗，款号次之，完整标题作辅助信息 */}
+                  <div className="flex items-center gap-3 min-w-0">
+                    <div
+                      className="relative shrink-0"
+                      onMouseEnter={(e) => {
+                        if (!thumb) return;
+                        const rect = e.currentTarget.getBoundingClientRect();
+                        const top = Math.min(
+                          Math.max(16, rect.top - 40),
+                          window.innerHeight - 280,
+                        );
+                        const left = Math.min(rect.right + 12, window.innerWidth - 248);
+                        setHoverPreview({ src: fileUrl(thumb), item, top, left });
                       }}
-                      onClick={() => setHighlightedId(item.id)}
-                      className={`transition-colors ${
-                        isChecked
-                          ? 'bg-rose-50/35'
-                          : isHighlighted
-                            ? 'bg-sky-50/50'
-                            : 'hover:bg-slate-50/80'
+                      onMouseLeave={() => setHoverPreview(null)}
+                    >
+                      {thumb ? (
+                        <img
+                          src={fileUrl(thumb)}
+                          alt={item.name}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onOpenDetail(item);
+                          }}
+                          className="w-12 h-12 rounded-[9px] object-contain border border-[#dfe5ed] bg-white p-0.5 cursor-pointer hover:border-[#26598b] transition-colors"
+                        />
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onOpenDetail(item);
+                          }}
+                          className="w-12 h-12 rounded-[9px] bg-[#f4f6f9] border border-dashed border-[#cfd6de] flex items-center justify-center text-[11px] text-[#54657a]"
+                        >
+                          缺图
+                        </button>
+                      )}
+                    </div>
+
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onOpenDetail(item);
+                          }}
+                          className="text-[14px] font-semibold text-[#182336] hover:text-[#c52b22] truncate text-left"
+                        >
+                          {item.name}
+                        </button>
+                        <span className="text-xs font-mono text-[#54657a] shrink-0">
+                          {item.styleCode}
+                        </span>
+                      </div>
+                      <div
+                        className="text-[13px] text-[#54657a] truncate mt-0.5"
+                        title={item.title}
+                      >
+                        {item.title}
+                      </div>
+                      {(report.titleOver ||
+                        report.invertedPriceSkuIds.size > 0 ||
+                        report.bannedWords.length > 0) && (
+                        <div className="flex flex-wrap gap-1 mt-1">
+                          {report.titleOver && (
+                            <span className="px-1.5 py-0.5 rounded bg-[#fdecec] text-[#b42318] text-[11px] font-medium">
+                              标题超长
+                            </span>
+                          )}
+                          {report.invertedPriceSkuIds.size > 0 && (
+                            <span className="px-1.5 py-0.5 rounded bg-[#fdecec] text-[#b42318] text-[11px] font-medium">
+                              价格异常
+                            </span>
+                          )}
+                          {report.bannedWords.length > 0 && (
+                            <span className="px-1.5 py-0.5 rounded bg-[#fff2cf] text-[#995005] text-[11px] font-medium">
+                              含极限词
+                            </span>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* 3. 拼单价与规格（普通价格深色，异常价格才标红；悬停展示价格构成） */}
+                  <div
+                    className="tabular-nums min-w-0"
+                    title={`${basePriceInfo.label} ¥${basePriceInfo.basePrice}${basePriceInfo.note ? `（${basePriceInfo.note}）` : ''}；点击核对商品查看逐条 SKU 价格明细`}
+                  >
+                    <div
+                      className={`text-[14px] font-semibold truncate ${
+                        hasPriceAnomaly ? 'text-[#c52b22]' : 'text-[#182336]'
                       }`}
                     >
-                      <td className="py-3 px-4">
-                        <AppCheckbox
-                          checked={isChecked}
-                          onChange={() => toggleOne(item.id)}
-                          ariaLabel={`勾选 ${item.styleCode}`}
-                        />
-                      </td>
-                      <td className="py-3 px-3 max-w-md">
-                        <div className="flex items-start gap-3.5">
-                          <div
-                            className="relative shrink-0 mt-0.5"
-                            onMouseEnter={(e) => {
-                              if (!thumb) return;
-                              const rect = e.currentTarget.getBoundingClientRect();
-                              const top = Math.min(
-                                Math.max(16, rect.top - 40),
-                                window.innerHeight - 280,
-                              );
-                              const left = Math.min(
-                                rect.right + 12,
-                                window.innerWidth - 248,
-                              );
-                              setHoverPreview({
-                                src: fileUrl(thumb),
-                                item,
-                                top,
-                                left,
-                              });
-                            }}
-                            onMouseLeave={() => setHoverPreview(null)}
-                          >
-                            {thumb ? (
-                              <>
-                                <img
-                                  src={fileUrl(thumb)}
-                                  alt={item.name}
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    onOpenDetail(item);
-                                  }}
-                                  className="w-16 h-16 rounded-xl object-contain border border-slate-200/90 bg-white p-0.5 cursor-pointer hover:ring-2 hover:ring-[#e02e24]/30 transition-all"
-                                />
-                                {item.mainImages.length > 1 && (
-                                  <span className="absolute -bottom-1 -right-1 px-1.5 py-0.5 rounded-md bg-slate-900/85 text-white text-[11px] leading-none font-medium tabular-nums">
-                                    {item.mainImages.length}图
-                                  </span>
-                                )}
-                              </>
-                            ) : (
-                              <div className="w-16 h-16 rounded-xl bg-slate-100 border border-slate-200 flex items-center justify-center text-xs text-slate-500">
-                                无主图
-                              </div>
-                            )}
-                          </div>
+                      {range.hasPrice
+                        ? range.min === range.max
+                          ? `¥${range.min}`
+                          : `¥${range.min} – ${range.max}`
+                        : '--'}
+                    </div>
+                    <div className="text-xs text-[#54657a] mt-0.5 truncate">
+                      {activeVariantCount} 款 × {modelCount} 机型
+                    </div>
+                  </div>
 
-                          <div className="min-w-0 space-y-1">
-                            <div className="flex items-center gap-1.5">
-                              <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 font-mono text-xs font-semibold shrink-0">
-                                {item.styleCode}
-                              </span>
-                              <span className="text-xs font-medium text-slate-500 truncate">
-                                {item.name}
-                              </span>
-                            </div>
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                onOpenDetail(item);
-                              }}
-                              className="text-left text-[13px] font-medium text-slate-900 hover:text-[#e02e24] line-clamp-2 leading-snug"
-                            >
-                              {item.title}
-                            </button>
-                            {(report.errors.length > 0 ||
-                              report.warnings.length > 0) && (
-                              <PreflightChips report={report} />
-                            )}
-                          </div>
-                        </div>
-                      </td>
-                      <td className="py-3 px-3 text-xs text-slate-600">
-                        <span className="line-clamp-2">
-                          {tpl?.name || (
-                            <span className="text-amber-700">未绑定模板</span>
-                          )}
-                        </span>
-                      </td>
-                      <td className="py-3 px-3 tabular-nums">
-                        <div className="text-xs font-medium text-slate-800">
-                          {activeVariantCount} 款 × {modelCount} 机型
-                        </div>
-                        <div className="text-xs text-slate-500">
-                          共 {range.activeCount} SKU
-                        </div>
-                        <div className="text-xs text-[#d4261c] font-semibold mt-0.5">
-                          {range.hasPrice
-                            ? range.min === range.max
-                              ? `¥${range.min}`
-                              : `¥${range.min} ~ ¥${range.max}`
-                            : '--'}
-                        </div>
-                      </td>
-                      <td className="py-3 px-3 text-xs tabular-nums">
-                        <div className="text-slate-700">
-                          主{item.mainImages.length} / 款{item.variants.length} / 详
-                          {item.detailImages.length}
-                        </div>
-                        <div className="mt-0.5">
-                          {item.imageCheckSummary.errors > 0 ? (
-                            <span className="text-rose-600 font-medium">
-                              {item.imageCheckSummary.errors} 张异常
-                            </span>
-                          ) : item.imageCheckSummary.fixed > 0 ? (
-                            <span className="text-sky-700">
-                              已修图 {item.imageCheckSummary.fixed} 张
-                            </span>
-                          ) : (
-                            <span className="text-emerald-700">全部合规</span>
-                          )}
-                        </div>
-                      </td>
-                      <td className="py-3 px-3 text-xs text-slate-700">
-                        {shop?.name || (
-                          <span className="text-slate-500">未指定</span>
-                        )}
-                      </td>
-                      <td className="py-3 px-3">
-                        <ProductStatusBadge
-                          status={item.status}
-                          unverified={unverified}
-                        />
-                        {item.lastError && (
-                          <div
-                            title={item.lastError}
-                            className={`text-xs truncate max-w-[130px] mt-1 ${
-                              unverified ? 'text-amber-700' : 'text-rose-600'
-                            }`}
+                  {/* 4. 目标店铺 */}
+                  <div className="text-[13px] text-[#182336] truncate">
+                    {shop?.name || <span className="text-[#54657a]">未指定</span>}
+                  </div>
+
+                  {/* 5. 状态 + 简短业务副说明 */}
+                  <div className="min-w-0">
+                    <ProductStatusBadge status={st} />
+                    <div
+                      className={`text-xs truncate mt-1 ${subNote.cls}`}
+                      title={item.lastError || subNote.text}
+                    >
+                      {subNote.text}
+                    </div>
+                  </div>
+
+                  {/* 6. 操作区：清晰主操作 + 悬停快捷图标 */}
+                  <div
+                    className="flex items-center justify-end gap-1"
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    {st === 'paused_review' ? (
+                      <button
+                        type="button"
+                        disabled={approvingId === item.id}
+                        onClick={() => void handleApproveReview(item)}
+                        className="btn-secondary h-8 px-2.5 rounded-lg text-xs font-semibold text-[#995005] border-[#f2d48f] bg-[#fff9eb] hover:bg-[#fff2cf] whitespace-nowrap inline-flex items-center gap-1"
+                        title="已核对机型与标题，单独放行此款进入草稿队列"
+                      >
+                        <Play className="w-3 h-3" />
+                        放行复核
+                      </button>
+                    ) : st === 'pending_verify' ? (
+                      <div className="flex items-center gap-1">
+                        {lastTask?.screenshotPath && (
+                          <button
+                            type="button"
+                            onClick={() => setPreviewShot(lastTask.screenshotPath)}
+                            className="p-1.5 rounded-lg text-[#995005] hover:bg-[#fff2cf]"
+                            title="查看现场截图"
                           >
-                            {item.lastError}
-                          </div>
+                            <ImageIcon className="w-4 h-4" />
+                          </button>
                         )}
-                      </td>
-                      <td className="py-3 px-4 text-right">
-                        <div
-                          className="inline-flex items-center gap-1"
-                          onClick={(e) => e.stopPropagation()}
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void onOpenDraft(item.targetShopId, item.pddDraftUrl)
+                          }
+                          className="btn-secondary h-8 px-2.5 rounded-lg text-xs font-medium whitespace-nowrap"
+                          title="打开草稿箱核实保存情况与规格报价"
                         >
-                          <button
-                            type="button"
-                            onClick={() => onOpenDetail(item)}
-                            title="编辑标题 / SKU 价格 / 图片"
-                            className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-100 hover:text-slate-900 transition-colors"
-                          >
-                            <SlidersHorizontal className="w-3.5 h-3.5" />
-                          </button>
-                          <button
-                            type="button"
-                            disabled={cloningId === item.id}
-                            onClick={() => void handleCloneOne(item)}
-                            title="克隆副本（方便跨店铺铺货）"
-                            className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-100 hover:text-slate-900 disabled:opacity-40 transition-colors"
-                          >
-                            <CopyPlus className="w-3.5 h-3.5" />
-                          </button>
-                          {item.status === 'draft_saved' ? (
-                            item.pddDraftUrl ? (
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  void onOpenDraft(
-                                    item.targetShopId,
-                                    item.pddDraftUrl,
-                                  )
-                                }
-                                title="在对应店铺浏览器中打开草稿箱"
-                                className="btn-secondary inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap"
-                              >
-                                <ExternalLink className="w-3 h-3" />
-                                打开草稿
-                              </button>
-                            ) : (
-                              <button
-                                type="button"
-                                disabled={isRowPushing}
-                                onClick={() => void handlePush([item.id])}
-                                className="btn-secondary px-2.5 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap"
-                              >
-                                再次推送
-                              </button>
-                            )
+                          核实草稿
+                        </button>
+                        <button
+                          type="button"
+                          disabled={approvingId === item.id}
+                          onClick={() => void handleConfirmVerified(item)}
+                          className="p-1.5 rounded-lg text-[#087556] hover:bg-[#e3f6ee]"
+                          title="我已在草稿箱核实无误，标记为已存草稿"
+                        >
+                          <CheckCircle2 className="w-4 h-4" />
+                        </button>
+                      </div>
+                    ) : st === 'draft_saved' ? (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void onOpenDraft(item.targetShopId, item.pddDraftUrl)
+                        }
+                        className="btn-secondary h-8 px-2.5 rounded-lg text-xs font-medium whitespace-nowrap inline-flex items-center gap-1"
+                      >
+                        <ExternalLink className="w-3 h-3 max-[1080px]:hidden" />
+                        打开草稿
+                      </button>
+                    ) : st === 'ready' ? (
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => handleOpenDetailTracked(item)}
+                          className="btn-secondary h-8 px-2.5 rounded-lg text-xs font-medium whitespace-nowrap"
+                        >
+                          核对商品
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isBusy || isRowPushing}
+                          onClick={() => void handlePush([item.id])}
+                          title="直接存入草稿队列"
+                          className="p-1.5 rounded-lg text-[#c52b22] hover:bg-[#ffebe7] disabled:opacity-40 max-[1080px]:hidden"
+                        >
+                          {isRowPushing ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
                           ) : (
-                            <button
-                              type="button"
-                              disabled={isBusy || isRowPushing}
-                              onClick={() => void handlePush([item.id])}
-                              title={
-                                isBusy ? '当前正在队列处理中' : '推入拼多多草稿箱'
-                              }
-                              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-rose-50 text-[#d4261c] border border-rose-200/90 text-xs font-semibold hover:bg-[#e02e24] hover:text-white disabled:opacity-45 disabled:hover:bg-rose-50 disabled:hover:text-[#d4261c] transition-colors whitespace-nowrap"
-                            >
-                              {isRowPushing && (
-                                <Loader2 className="w-3 h-3 animate-spin" />
-                              )}
-                              {item.status === 'running'
-                                ? '填表中'
-                                : item.status === 'queued'
-                                  ? '排队中'
-                                  : item.status === 'failed'
-                                    ? '重试'
-                                    : '推草稿箱'}
-                            </button>
+                            <Send className="w-3.5 h-3.5" />
                           )}
-                          <button
-                            type="button"
-                            onClick={() => void handleDeleteOne(item)}
-                            title="从工作台移除"
-                            className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 transition-colors"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        </div>
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => onOpenDetail(item)}
+                        className="btn-secondary h-8 px-2.5 rounded-lg text-xs font-medium whitespace-nowrap"
+                      >
+                        {st === 'failed' ? '排查修改' : '核对商品'}
+                      </button>
+                    )}
+
+                    {/* 次级快捷图标（常规宽度下悬停显示，保持画面克制） */}
+                    <div className="hidden xl:flex items-center opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity">
+                      <button
+                        type="button"
+                        disabled={cloningId === item.id}
+                        onClick={() => void handleCloneOne(item)}
+                        title="复制一份（铺到另一店铺）"
+                        className="p-1 rounded text-[#54657a] hover:text-[#182336] hover:bg-slate-100"
+                      >
+                        <CopyPlus className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleDeleteOne(item)}
+                        title="移除此商品"
+                        className="p-1 rounded text-[#54657a] hover:text-[#c52b22] hover:bg-rose-50"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
           </div>
         </div>
       )}
 
-      {/* Floating Contextual Batch Action Bar */}
+      {/* 列表脚标 */}
+      {filtered.length > 0 && (
+        <div className="flex items-center justify-between text-xs text-[#54657a] px-1">
+          <span>
+            共 {filtered.length} 款
+            {filtered.length !== products.length ? `（总计 ${products.length} 款）` : ''}
+          </span>
+          <span>仅保存草稿，不会直接开卖</span>
+        </div>
+      )}
+
+      {/* 4. 批量操作栏：置于工作区底部独立布局空间，永不偏移、永不遮挡商品行 */}
       {selectedIds.size > 0 && (
-        <div className="fixed bottom-5 left-1/2 -translate-x-1/2 z-30 max-w-[calc(100vw-2rem)] bg-slate-900/95 text-white backdrop-blur-md rounded-2xl px-4 py-2.5 shadow-[0_24px_60px_-10px_rgba(15,23,42,0.5)] ring-1 ring-white/15 flex flex-wrap items-center gap-2.5 animate-dock-up">
-          <div className="flex items-center gap-2 pr-2 border-r border-white/15 text-xs tabular-nums">
-            <span className="font-semibold">已选 {selectedIds.size} 项</span>
-            {hiddenSelectedCount > 0 && (
-              <span className="px-1.5 py-0.5 rounded bg-amber-400/20 text-amber-200 text-[11px]">
-                含 {hiddenSelectedCount} 项在其他筛选
-              </span>
-            )}
-            <button
-              type="button"
-              onClick={() => setSelectedIds(new Set())}
-              className="text-slate-400 hover:text-white underline text-xs"
-            >
-              清空
-            </button>
-          </div>
-
-          <div className="inline-flex items-center gap-1">
-            <Store className="w-3.5 h-3.5 text-slate-400" />
-            <select
-              value={batchShopId}
-              disabled={batchBusy}
-              onChange={(e) => {
-                setBatchShopId(e.target.value);
-                void handleBatchAssignShop(e.target.value);
-              }}
-              className="px-2 py-1.5 rounded-lg bg-white/10 border border-white/15 text-xs text-white focus:outline-none focus:bg-slate-800"
-            >
-              <option value="" className="text-slate-900">
-                批量改店铺...
-              </option>
-              {shops.map((s) => (
-                <option key={s.id} value={s.id} className="text-slate-900">
-                  {s.name}
-                </option>
-              ))}
-              <option value="__clear__" className="text-slate-900">
-                清除店铺绑定
-              </option>
-            </select>
-          </div>
-
-          <div className="inline-flex items-center gap-1.5">
-            <select
-              value={batchTemplateId}
-              disabled={batchBusy}
-              onChange={(e) => setBatchTemplateId(e.target.value)}
-              className="px-2 py-1.5 rounded-lg bg-white/10 border border-white/15 text-xs text-white focus:outline-none focus:bg-slate-800 max-w-[165px]"
-            >
-              <option value="" className="text-slate-900">
-                批量换模板...
-              </option>
-              {templates.map((t) => (
-                <option key={t.id} value={t.id} className="text-slate-900">
-                  {t.name}
-                </option>
-              ))}
-            </select>
-            {batchTemplateId && (
-              <>
-                <label className="inline-flex items-center gap-1 text-xs text-slate-300 cursor-pointer select-none">
-                  <AppCheckbox
-                    size="sm"
-                    checked={preserveTitleOnBatch}
-                    onChange={() => setPreserveTitleOnBatch((v) => !v)}
-                  />
-                  保留标题
-                </label>
+        <div className="sticky bottom-3 z-20 space-y-2 animate-dock-up">
+          {/* 统一两步确认批量修改面板 */}
+          {batchEditorOpen && (
+            <div className="floating-surface p-4 space-y-3 animate-pop-in">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <SlidersHorizontal className="w-4 h-4 text-[#182336]" />
+                  <h3 className="text-[14px] font-semibold text-[#182336]">
+                    批量修改预览（已选 {selectedIds.size} 款）
+                  </h3>
+                </div>
                 <button
                   type="button"
-                  disabled={batchBusy}
-                  onClick={() => void handleBatchApplyTemplate()}
-                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white text-slate-900 text-xs font-semibold hover:bg-slate-100 disabled:opacity-40"
+                  onClick={() => setBatchEditorOpen(false)}
+                  className="p-1 rounded-lg text-[#54657a] hover:bg-slate-100"
                 >
-                  <Layers className="w-3.5 h-3.5" />
-                  套用
+                  <X className="w-4 h-4" />
                 </button>
-              </>
-            )}
-          </div>
+              </div>
 
-          <button
-            type="button"
-            disabled={batchBusy}
-            onClick={() => void handleBatchDelete()}
-            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-rose-300 hover:bg-rose-500/20 hover:text-rose-200 text-xs font-medium transition-colors"
-          >
-            <Trash2 className="w-3.5 h-3.5" />
-            移除
-          </button>
+              <div className="flex flex-wrap items-center gap-2">
+                <select
+                  value={batchKind}
+                  onChange={(e) => {
+                    setBatchKind(e.target.value as BatchActionKind);
+                    setBatchSubTplValue('');
+                  }}
+                  className="select-base h-9 pl-3 text-[13px] font-medium"
+                >
+                  <option value="shop">更换目标店铺</option>
+                  <option value="price_delta">批量涨价 / 降价</option>
+                  <option value="price_tpl">套用价格模板</option>
+                  <option value="template">更换商品模板</option>
+                  <option value="attr_tpl">套用属性模板</option>
+                  <option value="color_tpl">套用颜色模板</option>
+                </select>
 
-          <div className="flex items-center gap-1.5 pl-2 border-l border-white/15">
-            <select
-              value={selectedShopId}
-              onChange={(e) => onSelectShopId(e.target.value)}
-              className="px-2.5 py-1.5 rounded-lg bg-white/10 border border-white/15 text-xs text-white focus:outline-none focus:bg-slate-800 max-w-[165px]"
-              title="批量推送的目标店铺"
-            >
-              {shops.map((s) => (
-                <option key={s.id} value={s.id} className="text-slate-900">
-                  → {s.name}
-                  {pausedShopIds.includes(s.id) ? ' (已暂停)' : ''}
-                </option>
-              ))}
-            </select>
-            <button
-              type="button"
-              onClick={() => void handlePush()}
-              disabled={pushingBatch}
-              className="btn-primary inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl text-xs font-semibold disabled:opacity-45 tabular-nums whitespace-nowrap"
-            >
-              {pushingBatch ? (
-                <Loader2 className="w-3.5 h-3.5 animate-spin" />
-              ) : (
-                <Rocket className="w-3.5 h-3.5" />
+                {batchKind === 'shop' && (
+                  <select
+                    value={batchShopValue}
+                    onChange={(e) => setBatchShopValue(e.target.value)}
+                    className="select-base h-9 pl-3 text-[13px] min-w-[200px]"
+                  >
+                    <option value="">选择目标店铺...</option>
+                    {shops.map((s) => (
+                      <option key={s.id} value={s.id}>
+                        {s.name}
+                      </option>
+                    ))}
+                    <option value="__clear__">清除店铺绑定</option>
+                  </select>
+                )}
+
+                {batchKind === 'template' && (
+                  <>
+                    <select
+                      value={batchTemplateValue}
+                      onChange={(e) => setBatchTemplateValue(e.target.value)}
+                      className="select-base h-9 pl-3 text-[13px] min-w-[220px]"
+                    >
+                      <option value="">选择商品模板...</option>
+                      {templates.map((t) => (
+                        <option key={t.id} value={t.id}>
+                          {t.name}
+                        </option>
+                      ))}
+                    </select>
+                    <label className="inline-flex items-center gap-1.5 text-[13px] text-[#182336] cursor-pointer">
+                      <AppCheckbox
+                        size="sm"
+                        checked={batchPreserveTitle}
+                        onChange={() => setBatchPreserveTitle((v) => !v)}
+                      />
+                      保留原有标题
+                    </label>
+                  </>
+                )}
+
+                {batchKind === 'price_delta' && (
+                  <input
+                    type="number"
+                    step="0.5"
+                    value={batchPriceDelta}
+                    onChange={(e) => setBatchPriceDelta(e.target.value)}
+                    placeholder="输入金额，如 +2 或 -1.5"
+                    className="input-base h-9 px-3 text-[13px] w-48 tabular-nums"
+                  />
+                )}
+
+                {batchKind === 'attr_tpl' && (
+                  <select
+                    value={batchSubTplValue}
+                    onChange={(e) => setBatchSubTplValue(e.target.value)}
+                    className="select-base h-9 pl-3 text-[13px] min-w-[220px]"
+                  >
+                    <option value="">选择商品属性模板...</option>
+                    {attributeTemplates.map((a) => (
+                      <option key={a.id} value={a.id}>
+                        {a.name}
+                      </option>
+                    ))}
+                  </select>
+                )}
+
+                {batchKind === 'color_tpl' && (
+                  <select
+                    value={batchSubTplValue}
+                    onChange={(e) => setBatchSubTplValue(e.target.value)}
+                    className="select-base h-9 pl-3 text-[13px] min-w-[220px]"
+                  >
+                    <option value="">选择产品颜色模板...</option>
+                    {colorTemplates.map((c) => (
+                      <option key={c.id} value={c.id}>
+                        {c.name}
+                      </option>
+                    ))}
+                  </select>
+                )}
+
+                {batchKind === 'price_tpl' && (
+                  <select
+                    value={batchSubTplValue}
+                    onChange={(e) => setBatchSubTplValue(e.target.value)}
+                    className="select-base h-9 pl-3 text-[13px] min-w-[220px]"
+                  >
+                    <option value="">选择价格模板...</option>
+                    {priceTemplates.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.name}
+                      </option>
+                    ))}
+                  </select>
+                )}
+              </div>
+
+              {/* 影响范围预览条 + 确认应用 */}
+              <div className="flex flex-wrap items-center justify-between gap-3 px-3.5 py-2.5 rounded-lg bg-[#f4f6f9] border border-[#dce3ea]">
+                <div className="min-w-0">
+                  <div className="text-[13px] font-semibold text-[#182336]">
+                    {batchPreview.headline}
+                  </div>
+                  <div className="text-xs text-[#54657a] mt-0.5">
+                    {batchPreview.detail}
+                  </div>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => setBatchEditorOpen(false)}
+                    className="btn-secondary h-9 px-3.5 rounded-lg text-[13px] font-medium"
+                  >
+                    取消
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!batchPreview.ready || batchBusy}
+                    onClick={() => void handleConfirmBatchModify()}
+                    className="btn-dark h-9 px-4 rounded-lg text-[13px] font-semibold disabled:opacity-45"
+                  >
+                    {batchBusy ? '应用中...' : `确认应用到 ${selectedIds.size} 款`}
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* 主批量操作条 */}
+          <div className="floating-surface px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-3 text-[13px] tabular-nums">
+              <span className="font-semibold text-[#182336]">
+                已选 {selectedIds.size} 款
+              </span>
+              {hiddenSelectedCount > 0 && (
+                <span className="px-2 py-0.5 rounded bg-[#fff2cf] text-[#995005] text-xs font-medium">
+                  含 {hiddenSelectedCount} 款在其他筛选
+                </span>
               )}
-              {pushingBatch ? '入队中...' : `推入草稿箱 (${selectedIds.size})`}
-            </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setSelectedIds(new Set());
+                  setBatchEditorOpen(false);
+                }}
+                className="text-[#54657a] hover:text-[#182336] font-medium"
+              >
+                取消选择
+              </button>
+              <button
+                type="button"
+                disabled={batchBusy}
+                onClick={() => void handleBatchDelete()}
+                className="text-[#54657a] hover:text-[#c52b22] inline-flex items-center gap-1 font-medium"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                移除
+              </button>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setBatchEditorOpen((v) => !v)}
+                className={`btn-secondary h-9 px-3.5 rounded-lg text-[13px] font-medium inline-flex items-center gap-1.5 ${
+                  batchEditorOpen ? 'border-[#26598b] bg-[#f2f7fe]' : ''
+                }`}
+              >
+                批量修改
+                <ChevronDown
+                  className={`w-3.5 h-3.5 text-[#54657a] transition-transform ${
+                    batchEditorOpen ? 'rotate-180' : ''
+                  }`}
+                />
+              </button>
+
+              <select
+                value={pushShopMode}
+                onChange={(e) => {
+                  setPushShopMode(e.target.value);
+                  if (e.target.value !== 'per_product') {
+                    onSelectShopId(e.target.value);
+                  }
+                }}
+                className="select-base h-9 pl-3 text-[13px] font-medium max-w-[220px]"
+                title="选择批量提交目标店铺策略"
+              >
+                <option value="per_product">
+                  {selectedShopGroups.length > 1
+                    ? `按各自店铺提交 · ${selectedShopGroups.length} 家`
+                    : selectedShopGroups.length === 1
+                      ? `提交至：${selectedShopGroups[0].shopName}`
+                      : '按各自绑定店铺提交'}
+                </option>
+                {shops.map((s) => (
+                  <option key={s.id} value={s.id}>
+                    统一提交至：{s.name}
+                    {pausedShopIds.includes(s.id) ? ' (已暂停)' : ''}
+                  </option>
+                ))}
+              </select>
+
+              <button
+                type="button"
+                onClick={() => void handlePush()}
+                disabled={pushingBatch}
+                className="btn-primary h-9 px-4 rounded-lg text-[13px] font-semibold inline-flex items-center gap-1.5 disabled:opacity-45 tabular-nums whitespace-nowrap"
+              >
+                {pushingBatch ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : (
+                  <Send className="w-3.5 h-3.5" />
+                )}
+                {pushingBatch ? '提交中…' : `加入草稿队列 (${selectedIds.size})`}
+              </button>
+            </div>
           </div>
         </div>
       )}
 
-      {/* Floating Fixed Thumbnail Hover Preview */}
+      {/* 缩略图悬浮预览 */}
       {hoverPreview && viewMode === 'table' && (
         <div
           style={{ top: hoverPreview.top, left: hoverPreview.left }}
-          className="fixed z-40 hidden md:block w-56 p-2 bg-white rounded-2xl shadow-[0_20px_50px_-10px_rgba(15,23,42,0.28)] ring-1 ring-slate-900/10 pointer-events-none animate-pop-in"
+          className="fixed z-40 hidden md:block w-56 p-2 modal-surface pointer-events-none animate-pop-in"
         >
           <img
             src={hoverPreview.src}
             alt={hoverPreview.item.name}
-            className="w-52 h-52 rounded-xl object-contain bg-slate-50 border border-slate-100"
+            className="w-52 h-52 rounded-lg object-contain bg-[#f8fafc] border border-[#e7ebf0]"
           />
-          <div className="mt-1.5 px-1 flex items-center justify-between text-xs text-slate-600">
-            <span className="font-mono font-semibold">
+          <div className="mt-1.5 px-1 flex items-center justify-between text-xs text-[#54657a]">
+            <span className="font-mono font-semibold text-[#182336]">
               {hoverPreview.item.styleCode}
             </span>
             <span>
               {hoverPreview.item.imageCheckSummary.fixed > 0
                 ? `已修图 ${hoverPreview.item.imageCheckSummary.fixed} 张`
-                : '尺寸合规'}
+                : '主图合规'}
             </span>
           </div>
         </div>
       )}
 
-      {/* Focus Review Mode (locked item ID snapshot to prevent skipping items) */}
+      {/* 现场截图灯箱（待核实快速查看现场） */}
+      {previewShot && (
+        <div
+          onClick={() => setPreviewShot(null)}
+          className="fixed inset-0 z-[75] bg-[#182336]/75 backdrop-blur-xs flex items-center justify-center p-6 animate-fade-in"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="max-w-5xl w-full max-h-[90vh] modal-surface p-3.5 flex flex-col gap-2.5 animate-pop-in"
+          >
+            <div className="flex items-center justify-between px-1">
+              <span className="text-[13px] font-semibold text-[#182336]">
+                保存草稿现场截图（按 Esc 关闭）
+              </span>
+              <button
+                type="button"
+                onClick={() => setPreviewShot(null)}
+                className="p-1.5 rounded-lg text-[#54657a] hover:bg-slate-100"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="overflow-auto rounded-lg border border-[#dce3ea] bg-[#f8fafc]">
+              <img
+                src={fileUrl(previewShot)}
+                alt="现场截图"
+                className="max-w-full rounded-lg mx-auto"
+              />
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 专注审款（连续上架键盘流模式） */}
       {focusSnapshotIds && focusSnapshotIds.length > 0 && (
         <FocusReviewModal
           itemIds={focusSnapshotIds}
           allProducts={products}
           templates={templates}
+          priceTemplates={priceTemplates}
+          models={models}
           shops={shops}
           defaultShopId={selectedShopId}
           onClose={() => setFocusSnapshotIds(null)}
@@ -1351,113 +2046,5 @@ export function WorkbenchPage({
         />
       )}
     </div>
-  );
-}
-
-function PreflightChips({ report }: { report: PreflightReport }) {
-  const tags: Array<{ text: string; tone: 'error' | 'warn'; title: string }> = [];
-  if (report.titleOver) {
-    tags.push({ text: '标题超长', tone: 'error', title: '超出拼多多 60 等效字符上限' });
-  }
-  if (report.invertedPriceSkuIds.size > 0) {
-    tags.push({
-      text: '价格异常',
-      tone: 'error',
-      title: '存在拼单价 ≤ 0 或单买价 ≤ 拼单价',
-    });
-  }
-  if (report.duplicateSkuCodes.length > 0) {
-    tags.push({
-      text: '编码重复',
-      tone: 'warn',
-      title: `重复编码如 ${report.duplicateSkuCodes[0]}`,
-    });
-  }
-  if (report.bannedWords.length > 0) {
-    tags.push({
-      text: '极限词',
-      tone: 'warn',
-      title: `疑似极限词：${report.bannedWords.join('、')}`,
-    });
-  }
-  if (report.lowPrices > 0) {
-    tags.push({
-      text: '低价预警',
-      tone: 'warn',
-      title: `有 ${report.lowPrices} 条 SKU 低于 ¥2`,
-    });
-  }
-  if (tags.length === 0) return null;
-  return (
-    <div className="flex flex-wrap items-center gap-1">
-      {tags.slice(0, 3).map((t) => (
-        <span
-          key={t.text}
-          title={t.title}
-          className={`inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[11px] font-medium ${
-            t.tone === 'error'
-              ? 'bg-rose-50 text-rose-700 border border-rose-200/80'
-              : 'bg-amber-50 text-amber-800 border border-amber-200/80'
-          }`}
-        >
-          <AlertTriangle className="w-2.5 h-2.5" />
-          {t.text}
-        </span>
-      ))}
-    </div>
-  );
-}
-
-function StatTile({
-  label,
-  value,
-  ratio,
-  active,
-  valueCls,
-  barCls,
-  ringCls,
-  alert = false,
-  onClick,
-}: {
-  label: string;
-  value: number;
-  ratio: number;
-  active: boolean;
-  valueCls: string;
-  barCls: string;
-  ringCls: string;
-  alert?: boolean;
-  onClick: () => void;
-}) {
-  return (
-    <button
-      type="button"
-      onClick={onClick}
-      className={`text-left card-surface px-4 py-3 transition-all hover:-translate-y-0.5 ${
-        active
-          ? `ring-2 ${ringCls} bg-white`
-          : alert
-            ? 'ring-1 ring-rose-300 bg-rose-50/35 hover:ring-rose-400'
-            : 'hover:ring-1 hover:ring-slate-900/12'
-      }`}
-    >
-      <div className="flex items-center justify-between text-xs text-slate-600 font-medium">
-        <span>{label}</span>
-        {active && (
-          <span className="w-1.5 h-1.5 rounded-full bg-slate-900" title="当前筛选" />
-        )}
-      </div>
-      <div className={`text-2xl font-bold mt-1 tracking-tight tabular-nums ${valueCls}`}>
-        {value}
-      </div>
-      <div className="h-[3px] w-full bg-slate-100 rounded-full mt-2 overflow-hidden">
-        <div
-          className={`h-full rounded-full transition-all duration-300 ${barCls} ${
-            active ? 'opacity-100' : 'opacity-45'
-          }`}
-          style={{ width: `${Math.min(100, Math.max(value > 0 ? 8 : 0, Math.round(ratio * 100)))}%` }}
-        />
-      </div>
-    </button>
   );
 }

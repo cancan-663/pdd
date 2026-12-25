@@ -1,17 +1,36 @@
 {
   "name": "pdd-phone-case-lister",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "private": true,
-  "description": "拼多多手机壳自动上架（一键加入草稿箱）本地看板与 Playwright 自动化系统",
+  "main": "electron/main.cjs",
+  "description": "拼多多商家工作台桌面端外挂：手机壳复合识别、AI 自动写标题、外接 API 网关与混合双通道自动存草稿",
   "type": "module",
   "scripts": {
     "dev": "concurrently -n API,WEB -c cyan,green \"tsx watch --no-warnings src/server/index.ts\" \"vite\"",
     "dev:server": "tsx watch --no-warnings src/server/index.ts",
     "dev:web": "vite",
+    "desktop": "npm run build && electron .",
+    "desktop:start": "electron .",
+    "pack:win": "npm run build && electron-builder --win portable",
     "build": "vite build && tsc -p tsconfig.server.json",
     "start": "node --no-warnings dist/server/index.js",
     "test": "vitest run",
     "probe:pdd": "tsx --no-warnings src/server/automation/probeCli.ts"
+  },
+  "build": {
+    "appId": "com.pddcase.workbench.plugin",
+    "productName": "拼多多手机壳桌面外挂",
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "electron/**/*",
+      "dist/**/*",
+      "package.json"
+    ],
+    "win": {
+      "target": ["portable", "nsis"]
+    }
   },
   "dependencies": {
     "cors": "^2.8.5",
@@ -32,6 +51,8 @@
     "@types/react-dom": "^19.0.4",
     "@vitejs/plugin-react": "^4.3.4",
     "concurrently": "^9.1.2",
+    "electron": "^45.8.2",
+    "electron-builder": "^26.18.0",
     "tailwindcss": "^4.0.9",
     "tsx": "^4.19.3",
     "typescript": "^5.7.3",

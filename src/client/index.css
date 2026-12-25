@@ -1,9 +1,26 @@
 @import "tailwindcss";
 
+:root {
+  --bg-page: #f4f6f9;
+  --bg-rail: #f7f9fc;
+  --bg-card: #ffffff;
+  --border-subtle: #dce3ea;
+  --border-input: #cfd6de;
+  --brand-red: #c52b22;
+  --brand-red-dark: #b6251e;
+  --text-primary: #182336;
+  --text-secondary: #54657a;
+}
+
 @layer base {
   body {
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
-      "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    font-family: "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei",
+      -apple-system, BlinkMacSystemFont, sans-serif;
+    background-color: var(--bg-page);
+    color: var(--text-primary);
+    font-size: 14px;
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
   }
 
   /* Tailwind v4 默认将 button 光标设为 default，显式恢复为小手 */
@@ -19,6 +36,15 @@
   select:disabled,
   input:disabled {
     cursor: not-allowed;
+  }
+
+  button:focus-visible,
+  a:focus-visible,
+  select:focus-visible,
+  input:focus-visible,
+  textarea:focus-visible {
+    outline: 2px solid #26598b;
+    outline-offset: 1px;
   }
 
   /* 隐藏原生数字输入框上下微调箭头，避免窄列挤压与误点 */
@@ -41,66 +67,75 @@
     background: transparent;
   }
   ::-webkit-scrollbar-thumb {
-    background: rgba(100, 116, 139, 0.28);
+    background: rgba(84, 101, 122, 0.28);
     border-radius: 9999px;
   }
   ::-webkit-scrollbar-thumb:hover {
-    background: rgba(100, 116, 139, 0.5);
+    background: rgba(84, 101, 122, 0.48);
   }
 }
 
 @layer components {
-  /* 使用真实 1px border 替代 box-shadow 描边，避免覆盖 Tailwind 的 ring-* 工具类 */
+  /* 阴影层级 1：普通内容卡片，极轻阴影，靠背景与极淡边框区分 */
   .card-surface {
-    background-color: #ffffff;
-    border: 1px solid rgba(15, 23, 42, 0.07);
-    border-radius: 1rem;
-    box-shadow:
-      inset 0 1px 0 rgba(255, 255, 255, 0.9),
-      0 1px 2px rgba(15, 23, 42, 0.035),
-      0 6px 18px -8px rgba(15, 23, 42, 0.06);
+    background-color: var(--bg-card);
+    border: 1px solid var(--border-subtle);
+    border-radius: 12px;
+    box-shadow: 0 1px 2px rgba(19, 40, 68, 0.04);
   }
 
   .card-inset {
-    background-color: #f8f9fb;
-    border: 1px solid rgba(15, 23, 42, 0.065);
-    border-radius: 0.75rem;
+    background-color: #f8fafc;
+    border: 1px solid #e4e9ef;
+    border-radius: 10px;
   }
 
-  /* 主操作按钮：微纵向渐变 + 顶部 1px 内高光 + 轻弥散红影 + 按压回弹 */
+  /* 阴影层级 2：悬浮/底部操作栏 */
+  .floating-surface {
+    background-color: #ffffff;
+    border: 1px solid #d6dee7;
+    border-radius: 12px;
+    box-shadow: 0 4px 16px -4px rgba(19, 40, 68, 0.12), 0 1px 3px rgba(19, 40, 68, 0.06);
+  }
+
+  /* 阴影层级 3：抽屉与弹窗 */
+  .modal-surface {
+    background-color: #ffffff;
+    border: 1px solid #dce3ea;
+    border-radius: 14px;
+    box-shadow: 0 24px 56px -12px rgba(19, 40, 68, 0.24);
+  }
+
+  /* 主品牌红按钮：#C52B22（白字对比度约 5.6:1）+ 微内高光 + 轻弥散红影 */
   .btn-primary {
-    background-image: linear-gradient(180deg, #ee4036 0%, #d4261c 100%);
+    background-image: linear-gradient(180deg, #cf342b 0%, #c52b22 100%);
     color: #ffffff;
-    border: 1px solid rgba(185, 28, 20, 0.9);
+    border: 1px solid #b6251e;
     box-shadow:
-      inset 0 1px 0 rgba(255, 255, 255, 0.24),
-      0 1px 2px rgba(185, 28, 20, 0.24),
-      0 4px 12px -4px rgba(224, 46, 36, 0.36);
+      inset 0 1px 0 rgba(255, 255, 255, 0.18),
+      0 2px 5px rgba(129, 38, 26, 0.2);
     transition: transform 0.12s ease, box-shadow 0.15s ease, filter 0.15s ease, opacity 0.15s ease;
   }
   .btn-primary:hover:not(:disabled) {
-    filter: brightness(1.04);
+    filter: brightness(1.05);
     box-shadow:
-      inset 0 1px 0 rgba(255, 255, 255, 0.28),
-      0 2px 4px rgba(185, 28, 20, 0.28),
-      0 8px 18px -6px rgba(224, 46, 36, 0.45);
+      inset 0 1px 0 rgba(255, 255, 255, 0.22),
+      0 4px 12px -3px rgba(197, 43, 34, 0.35);
   }
   .btn-primary:active:not(:disabled) {
     transform: scale(0.985);
-    filter: brightness(0.98);
+    filter: brightness(0.97);
   }
 
   .btn-dark {
-    background-image: linear-gradient(180deg, #1e293b 0%, #0f172a 100%);
+    background-color: #182336;
     color: #ffffff;
-    border: 1px solid #0f172a;
-    box-shadow:
-      inset 0 1px 0 rgba(255, 255, 255, 0.14),
-      0 1px 2px rgba(15, 23, 42, 0.18);
-    transition: transform 0.12s ease, box-shadow 0.15s ease, filter 0.15s ease, opacity 0.15s ease;
+    border: 1px solid #121b2a;
+    box-shadow: 0 1px 2px rgba(19, 40, 68, 0.16);
+    transition: transform 0.12s ease, background-color 0.15s ease, opacity 0.15s ease;
   }
   .btn-dark:hover:not(:disabled) {
-    filter: brightness(1.1);
+    background-color: #24334b;
   }
   .btn-dark:active:not(:disabled) {
     transform: scale(0.985);
@@ -108,15 +143,15 @@
 
   .btn-secondary {
     background-color: #ffffff;
-    color: #334155;
-    border: 1px solid rgba(15, 23, 42, 0.12);
-    box-shadow: 0 1px 1.5px rgba(15, 23, 42, 0.03);
+    color: #182336;
+    border: 1px solid #d5dbe3;
+    box-shadow: 0 1px 1.5px rgba(19, 40, 68, 0.03);
     transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease, transform 0.12s ease;
   }
   .btn-secondary:hover:not(:disabled) {
-    background-color: #f8fafc;
-    border-color: rgba(15, 23, 42, 0.2);
-    color: #0f172a;
+    background-color: #f7f9fc;
+    border-color: #b8c4d2;
+    color: #182336;
   }
   .btn-secondary:active:not(:disabled) {
     transform: scale(0.985);
@@ -124,46 +159,53 @@
 
   .input-base {
     background-color: #ffffff;
-    border: 1px solid rgba(15, 23, 42, 0.14);
-    border-radius: 0.75rem;
-    color: #0f172a;
+    border: 1px solid var(--border-input);
+    border-radius: 8px;
+    color: var(--text-primary);
     transition: border-color 0.14s ease, box-shadow 0.14s ease, background-color 0.14s ease;
   }
+  .input-base::placeholder {
+    color: #6b7c93;
+  }
   .input-base:hover:not(:disabled):not(:focus) {
-    border-color: rgba(15, 23, 42, 0.24);
+    border-color: #aab6c5;
   }
   .input-base:focus {
     outline: none;
-    border-color: rgba(15, 23, 42, 0.45);
-    box-shadow: 0 0 0 3px rgba(15, 23, 42, 0.08);
+    border-color: #26598b;
+    box-shadow: 0 0 0 3px rgba(38, 89, 139, 0.14);
   }
 
   .select-base {
     appearance: none;
     background-color: #ffffff;
-    border: 1px solid rgba(15, 23, 42, 0.14);
-    border-radius: 0.75rem;
-    color: #1e293b;
+    border: 1px solid var(--border-input);
+    border-radius: 8px;
+    color: var(--text-primary);
     padding-right: 2rem;
-    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='%2364748b' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='%2354657a' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
     background-repeat: no-repeat;
-    background-position: right 0.6rem center;
+    background-position: right 0.55rem center;
     background-size: 14px;
     transition: border-color 0.14s ease, box-shadow 0.14s ease;
   }
   .select-base:hover:not(:disabled):not(:focus) {
-    border-color: rgba(15, 23, 42, 0.24);
+    border-color: #aab6c5;
   }
   .select-base:focus {
     outline: none;
-    border-color: rgba(15, 23, 42, 0.45);
-    box-shadow: 0 0 0 3px rgba(15, 23, 42, 0.08);
+    border-color: #26598b;
+    box-shadow: 0 0 0 3px rgba(38, 89, 139, 0.14);
   }
 }
 
 @layer utilities {
   .tabular-nums {
     font-variant-numeric: tabular-nums;
+  }
+
+  .text-muted {
+    color: #54657a;
   }
 
   .animate-drawer-in {
@@ -179,7 +221,7 @@
   }
 
   .animate-dock-up {
-    animation: dockUp 0.2s cubic-bezier(0.16, 1, 0.3, 1) both;
+    animation: dockUp 0.18s cubic-bezier(0.16, 1, 0.3, 1) both;
   }
 }
 
@@ -206,7 +248,7 @@
 @keyframes popIn {
   from {
     opacity: 0;
-    transform: translateY(6px) scale(0.97);
+    transform: translateY(6px) scale(0.98);
   }
   to {
     opacity: 1;
@@ -214,13 +256,14 @@
   }
 }
 
+/* 修复原 translate(-50%, ...) 与 Tailwind -translate-x-1/2 叠加导致的左下角偏移 Bug */
 @keyframes dockUp {
   from {
     opacity: 0;
-    transform: translate(-50%, 14px) scale(0.97);
+    transform: translateY(10px);
   }
   to {
     opacity: 1;
-    transform: translate(-50%, 0) scale(1);
+    transform: translateY(0);
   }
 }

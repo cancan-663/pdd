@@ -12,10 +12,16 @@ import {
   Upload,
   Search,
   Loader2,
+  Tag,
+  Palette,
+  BadgeDollarSign,
 } from 'lucide-react';
 import type {
+  AttributeTemplate,
   CaseTemplate,
+  ColorTemplate,
   DeviceModel,
+  PriceTemplate,
   ProductItem,
   VariantPriceRule,
 } from '@shared/types';
@@ -25,6 +31,11 @@ import { NumberInput } from '../components/NumberInput';
 import { useToast } from '../components/Toast';
 import { useConfirm } from '../components/ConfirmDialog';
 import {
+  AttributeTemplateEditor,
+  ColorTemplateEditor,
+  PriceTemplateEditor,
+} from '../components/SubTemplateEditors';
+import {
   calcPddTitleUnits,
   renderTemplateTitlePreview,
 } from '../utils/format';
@@ -32,6 +43,9 @@ import {
 interface Props {
   isActive: boolean;
   templates: CaseTemplate[];
+  attributeTemplates: AttributeTemplate[];
+  colorTemplates: ColorTemplate[];
+  priceTemplates: PriceTemplate[];
   models: DeviceModel[];
   products: ProductItem[];
   onRefresh: () => Promise<void>;
@@ -81,6 +95,9 @@ function toAttrRecord(rows: AttrRow[]): Record<string, string> {
 export function TemplatesPage({
   isActive,
   templates,
+  attributeTemplates,
+  colorTemplates,
+  priceTemplates,
   models,
   products,
   onRefresh,
@@ -88,7 +105,9 @@ export function TemplatesPage({
   const toast = useToast();
   const confirm = useConfirm();
 
-  const [subTab, setSubTab] = useState<'templates' | 'models'>('templates');
+  const [subTab, setSubTab] = useState<
+    'templates' | 'attributes' | 'colors' | 'prices' | 'models'
+  >('templates');
   const [activeId, setActiveId] = useState<string>(templates[0]?.id || '');
   const [form, setForm] = useState<CaseTemplate | null>(null);
   const [attrRows, setAttrRows] = useState<AttrRow[]>([]);
@@ -470,13 +489,16 @@ export function TemplatesPage({
       const text = await file.text();
       const parsed = JSON.parse(text) as {
         templates?: CaseTemplate[];
+        attributeTemplates?: AttributeTemplate[];
+        colorTemplates?: ColorTemplate[];
+        priceTemplates?: PriceTemplate[];
         models?: DeviceModel[];
       };
       const res = await api.importConfigBackup(parsed);
       loadedIdRef.current = '';
       await onRefresh();
       toast.success(
-        `导入完成：${res.templateCount} 个模板、${res.modelCount} 个机型`,
+        `导入完成：${res.templateCount} 个总模板、${res.attributeTemplateCount || 0} 个属性模板、${res.colorTemplateCount || 0} 个颜色模板、${res.priceTemplateCount || 0} 个价格模板、${res.modelCount} 个机型`,
       );
     } catch (err) {
       toast.error(`导入失败：${err instanceof Error ? err.message : String(err)}`);
@@ -499,11 +521,11 @@ export function TemplatesPage({
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex gap-2">
+        <div className="flex flex-wrap gap-2">
           <button
             type="button"
             onClick={() => setSubTab('templates')}
-            className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-semibold transition-all ${
+            className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold transition-all ${
               subTab === 'templates'
                 ? 'btn-dark'
                 : 'btn-secondary'
@@ -514,8 +536,44 @@ export function TemplatesPage({
           </button>
           <button
             type="button"
+            onClick={() => setSubTab('attributes')}
+            className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold transition-all ${
+              subTab === 'attributes'
+                ? 'btn-dark'
+                : 'btn-secondary'
+            }`}
+          >
+            <Tag className="w-3.5 h-3.5" />
+            商品属性模板 ({attributeTemplates.length})
+          </button>
+          <button
+            type="button"
+            onClick={() => setSubTab('colors')}
+            className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold transition-all ${
+              subTab === 'colors'
+                ? 'btn-dark'
+                : 'btn-secondary'
+            }`}
+          >
+            <Palette className="w-3.5 h-3.5" />
+            产品颜色模板 ({colorTemplates.length})
+          </button>
+          <button
+            type="button"
+            onClick={() => setSubTab('prices')}
+            className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold transition-all ${
+              subTab === 'prices'
+                ? 'btn-dark'
+                : 'btn-secondary'
+            }`}
+          >
+            <BadgeDollarSign className="w-3.5 h-3.5" />
+            价格模板 ({priceTemplates.length})
+          </button>
+          <button
+            type="button"
             onClick={() => setSubTab('models')}
-            className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-semibold transition-all ${
+            className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold transition-all ${
               subTab === 'models'
                 ? 'btn-dark'
                 : 'btn-secondary'
@@ -644,6 +702,108 @@ export function TemplatesPage({
                     )}
                     {saving ? '保存中...' : '保存模板'}
                   </button>
+                </div>
+              </div>
+
+              {/* 组合绑定三个独立子模板 */}
+              <div className="rounded-xl bg-rose-50/50 border border-rose-200/70 p-4 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="text-xs font-semibold text-rose-950">
+                    默认组合子模板绑定（导入/侧边栏选此总模板时自动带出，也可按需单独覆盖）
+                  </div>
+                  <div className="flex items-center gap-2 text-[11px]">
+                    <button
+                      type="button"
+                      onClick={() => setSubTab('attributes')}
+                      className="text-rose-700 hover:underline font-medium"
+                    >
+                      管理属性模板
+                    </button>
+                    <span className="text-rose-300">|</span>
+                    <button
+                      type="button"
+                      onClick={() => setSubTab('colors')}
+                      className="text-rose-700 hover:underline font-medium"
+                    >
+                      管理颜色模板
+                    </button>
+                    <span className="text-rose-300">|</span>
+                    <button
+                      type="button"
+                      onClick={() => setSubTab('prices')}
+                      className="text-rose-700 hover:underline font-medium"
+                    >
+                      管理价格模板
+                    </button>
+                  </div>
+                </div>
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-600 mb-1">
+                      默认商品属性模板
+                    </label>
+                    <select
+                      value={form.attributeTemplateId || ''}
+                      onChange={(e) =>
+                        setForm({
+                          ...form,
+                          attributeTemplateId: e.target.value || null,
+                        })
+                      }
+                      className="select-base w-full pl-2.5 py-1.5 text-xs bg-white"
+                    >
+                      <option value="">不绑定（仅用下方基础属性）</option>
+                      {attributeTemplates.map((a) => (
+                        <option key={a.id} value={a.id}>
+                          {a.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-600 mb-1">
+                      默认产品颜色模板
+                    </label>
+                    <select
+                      value={form.colorTemplateId || ''}
+                      onChange={(e) =>
+                        setForm({
+                          ...form,
+                          colorTemplateId: e.target.value || null,
+                        })
+                      }
+                      className="select-base w-full pl-2.5 py-1.5 text-xs bg-white"
+                    >
+                      <option value="">不绑定（按 SKU 图原名）</option>
+                      {colorTemplates.map((c) => (
+                        <option key={c.id} value={c.id}>
+                          {c.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-600 mb-1">
+                      默认价格模板
+                    </label>
+                    <select
+                      value={form.priceTemplateId || ''}
+                      onChange={(e) =>
+                        setForm({
+                          ...form,
+                          priceTemplateId: e.target.value || null,
+                        })
+                      }
+                      className="select-base w-full pl-2.5 py-1.5 text-xs bg-white"
+                    >
+                      <option value="">不绑定（按下方基准价规则）</option>
+                      {priceTemplates.map((p) => (
+                        <option key={p.id} value={p.id}>
+                          {p.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
                 </div>
               </div>
 
@@ -1168,6 +1328,30 @@ export function TemplatesPage({
             </div>
           )}
         </div>
+      )}
+
+      {subTab === 'attributes' && (
+        <AttributeTemplateEditor
+          templates={attributeTemplates}
+          products={products}
+          onRefresh={onRefresh}
+        />
+      )}
+
+      {subTab === 'colors' && (
+        <ColorTemplateEditor
+          templates={colorTemplates}
+          products={products}
+          onRefresh={onRefresh}
+        />
+      )}
+
+      {subTab === 'prices' && (
+        <PriceTemplateEditor
+          templates={priceTemplates}
+          products={products}
+          onRefresh={onRefresh}
+        />
       )}
 
       {subTab === 'models' && (

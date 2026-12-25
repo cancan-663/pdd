@@ -1,8 +1,13 @@
 import type {
+  AttributeTemplate,
   CaseTemplate,
+  ColorTemplate,
   DeviceModel,
   ImageFitMode,
+  KnowledgeItem,
+  KnowledgeSource,
   PddSelectorConfig,
+  PriceTemplate,
   ProductItem,
   ProductSku,
   ProductVariant,
@@ -11,7 +16,13 @@ import type {
   ScanFolderPreviewItem,
   Shop,
 } from '@shared/types';
+import {
+  DEFAULT_ATTRIBUTE_TEMPLATES,
+  DEFAULT_COLOR_TEMPLATES,
+  DEFAULT_PRICE_TEMPLATES,
+} from '@shared/catalogPresets';
 import { renderTemplateTitlePreview } from '../utils/format';
+import { resolveReadyOrPendingStatus } from '@shared/preflight';
 
 const STORAGE_KEY = 'pdd_lister_demo_state_v1';
 
@@ -1329,6 +1340,555 @@ export const demoApi = {
     };
     saveState(s);
     return s.selectors;
+  },
+
+  async recognizeCase(payload: { text?: string; folderName?: string }) {
+    const s = loadState();
+    const matched = s.models.slice(0, 4).map((m) => ({
+      rawText: m.name,
+      modelId: m.id,
+      brand: m.brand,
+      series: m.series,
+      modelName: m.name,
+      code: m.code,
+      confidence: 0.9,
+      isUnregistered: false,
+      source: 'text' as const,
+    }));
+    return {
+      detectedBrand: '苹果',
+      primaryModel: matched[0]?.modelName || 'iPhone 16 Pro Max',
+      matchedModels: matched,
+      unregisteredModels: [],
+      material: '液态硅胶',
+      craft: ['磁吸'],
+      style: ['可爱卡通', 'ins风简约'],
+      colors: ['奶油白'],
+      features: ['气囊防摔', '全包镜头保护', '磁吸无线充'],
+      sellingPoints: ['气囊防摔', '磁吸无线充', '全包镜头保护'],
+      suggestedName: payload.folderName || '奶油小熊磁吸气囊壳',
+      suggestedAttributes: {
+        适用手机品牌: 'Apple/苹果',
+        材质: '液态硅胶',
+        保护套质地: '硅胶/TPU',
+        流行元素: '磁吸/气囊防摔',
+        风格: '可爱/ins风',
+      },
+      cameraCutoutNote: '在线演示模式仿真识别结果',
+      ocrText: payload.text || '',
+      confidence: 0.91,
+      needsReview: false,
+      reviewReason: null,
+      providerName: '在线演示仿真引擎',
+      usedFallback: true,
+      rawSummary: '演示模式已模拟完成手机壳型号与卖点识别',
+      createdAt: new Date().toISOString(),
+    };
+  },
+
+  async generateTitles(payload: { productName?: string }) {
+    const name = payload.productName || '奶油小熊气囊壳';
+    return {
+      candidates: [
+        {
+          id: 'demo-tc-1',
+          title: `适用苹果16/15ProMax${name}液态硅胶全包防摔手机壳`,
+          style: 'search_boost' as const,
+          styleLabel: '高搜词全面型',
+          units: 54,
+          isCompliant: true,
+          complianceFixes: [],
+          warnings: [],
+          reason: '演示候选：覆盖核心热搜型号词与材质防摔卖点',
+        },
+        {
+          id: 'demo-tc-2',
+          title: `适用苹果16ProMax磁吸防摔${name}镜头全包新款保护套`,
+          style: 'pain_point' as const,
+          styleLabel: '功能卖点转化型',
+          units: 54,
+          isCompliant: true,
+          complianceFixes: [],
+          warnings: [],
+          reason: '演示候选：前置磁吸与防摔痛点卖点',
+        },
+        {
+          id: 'demo-tc-3',
+          title: `适用苹果16/15高级感ins风${name}男女网红硅胶手机壳`,
+          style: 'aesthetic' as const,
+          styleLabel: '颜值种草风格型',
+          units: 52,
+          isCompliant: true,
+          complianceFixes: [],
+          warnings: [],
+          reason: '演示候选：突出风格颜值与人群种草词',
+        },
+      ],
+      providerName: '在线演示仿真引擎',
+      usedFallback: true,
+    };
+  },
+
+  async quickCreateProduct(payload: {
+    images?: Array<{ fileName: string; base64DataUrl?: string; localPath?: string }>;
+    title?: string;
+    productName?: string;
+    templateId?: string | null;
+    targetShopId?: string | null;
+    baseGroupPrice?: number | null;
+    costPrice?: number | null;
+    modelSelectionMode?: ProductItem['modelSelectionMode'];
+    selectedModelIds?: string[];
+  }) {
+    const s = loadState();
+    const base = s.products[0];
+    const tpl =
+      (payload.templateId
+        ? s.templates.find((t) => t.id === payload.templateId)
+        : null) || s.templates[0];
+    const now = new Date().toISOString();
+    const mainImages = (payload.images || []).map((img, idx) => ({
+      id: `img-qk-${Date.now()}-${idx}`,
+      role: 'main' as const,
+      originalPath: img.base64DataUrl || img.localPath || '',
+      processedPath: img.base64DataUrl || img.localPath || '',
+      fileName: img.fileName,
+      label: img.fileName,
+      width: 800,
+      height: 800,
+      sizeBytes: 120000,
+      processedWidth: 800,
+      processedHeight: 800,
+      processedSizeBytes: 120000,
+      complianceStatus: 'ok' as const,
+      complianceNote: '合规',
+    }));
+
+    const effectiveModels =
+      payload.modelSelectionMode === 'manual'
+        ? s.models.filter((m) => (payload.selectedModelIds || []).includes(m.id))
+        : payload.modelSelectionMode === 'template'
+          ? s.models.filter((m) =>
+              tpl.modelSelections.some((ms) => ms.modelId === m.id),
+            )
+          : payload.selectedModelIds && payload.selectedModelIds.length > 0
+            ? s.models.filter((m) => payload.selectedModelIds!.includes(m.id))
+            : s.models.filter((m) =>
+                tpl.modelSelections.some((ms) => ms.modelId === m.id),
+              );
+
+    const styleCode = `QK${Math.floor(100 + Math.random() * 900)}`;
+    const variants: ProductVariant[] = [
+      {
+        id: `v-${styleCode}-1`,
+        name: '默认主图款',
+        code: 'STD',
+        imageId: mainImages[0]?.id || null,
+        imagePath: mainImages[0]?.processedPath || null,
+        priceDelta: 0,
+        enabled: true,
+      },
+    ];
+    const effectiveTpl: CaseTemplate = {
+      ...tpl,
+      modelSelections: effectiveModels.map((m) => ({ modelId: m.id })),
+    };
+    const built = buildSkusForDemo(
+      styleCode,
+      effectiveTpl,
+      s.models,
+      variants,
+      payload.baseGroupPrice ?? null,
+    );
+
+    const created: ProductItem = {
+      ...base,
+      id: `prod-${Math.random().toString(36).slice(2, 8)}`,
+      styleCode,
+      name: payload.productName || '新款防摔手机壳',
+      title: payload.title || base.title,
+      templateId: tpl.id,
+      targetShopId: payload.targetShopId ?? s.shops[0]?.id ?? null,
+      status: 'draft_pending',
+      mainImages,
+      detailImages: [],
+      variants: built.variants,
+      skus: built.skus,
+      baseGroupPrice: payload.baseGroupPrice ?? null,
+      costPrice: payload.costPrice ?? null,
+      modelSelectionMode: payload.modelSelectionMode || 'auto',
+      imageCheckSummary: {
+        total: mainImages.length,
+        compliant: mainImages.length,
+        fixed: 0,
+        errors: 0,
+        warnings: [],
+      },
+      lastTaskId: null,
+      lastError: null,
+      pddDraftUrl: null,
+      createdAt: now,
+      updatedAt: now,
+    };
+    created.status = resolveReadyOrPendingStatus(created);
+    s.products.unshift(created);
+    saveState(s);
+    return created;
+  },
+
+  async registerUnregisteredModel(payload: { model: { brand: string; series: string; modelName: string; code: string } }) {
+    const s = loadState();
+    const created: DeviceModel = {
+      id: `m-${Math.random().toString(36).slice(2, 8)}`,
+      brand: payload.model.brand || '通用',
+      series: payload.model.series || '新机型系列',
+      name: payload.model.modelName,
+      code: payload.model.code || 'NEW',
+      aliases: [],
+      priceDelta: 0,
+      sortOrder: 900,
+      enabled: true,
+    };
+    s.models.push(created);
+    saveState(s);
+    return { model: created };
+  },
+
+  async getTitleRules() {
+    return {
+      hotKeywords: ['防摔', '全包镜头', '高级感', '磁吸无线充'],
+      bannedWords: ['全网最低', '第一', '绝对', '100%', '官方正品'],
+      brandPrefixRequired: true,
+      maxUnits: 60,
+      customPrompt: '演示模式标题规则',
+    };
+  },
+  async saveTitleRules(rules: {
+    hotKeywords: string[];
+    bannedWords: string[];
+    brandPrefixRequired: boolean;
+    maxUnits: number;
+    customPrompt: string;
+  }) {
+    return rules;
+  },
+
+  async listAiProfiles() {
+    return [];
+  },
+  async saveAiProfile() {
+    throw new Error('在线演示版不支持持久化外接 API Key，请在本地桌面版运行');
+  },
+  async deleteAiProfile() {
+    return { deleted: true };
+  },
+  async testAiProfile() {
+    throw new Error('在线演示版无法发起真实外接 API 探测');
+  },
+
+  async listHttpConnectors() {
+    return [];
+  },
+  async saveHttpConnector() {
+    throw new Error('在线演示版不支持保存自定义 HTTP 连接器，请在本地桌面版运行');
+  },
+  async deleteHttpConnector() {
+    return { deleted: true };
+  },
+  async testHttpConnector() {
+    throw new Error('在线演示版无法触发真实 Webhook');
+  },
+
+  async listErpConnectors() {
+    return [];
+  },
+  async saveErpConnector() {
+    throw new Error('在线演示版不支持保存 ERP 连接器');
+  },
+  async testErpConnector() {
+    throw new Error('在线演示版无法测试 ERP 连接器');
+  },
+
+  async getLocalRestApiConfig() {
+    return {
+      enabled: true,
+      bindHost: '127.0.0.1' as const,
+      requireToken: true,
+      hasToken: true,
+      tokenMasked: 'pdd_****demo',
+      allowedOrigins: [],
+    };
+  },
+  async getLocalRestApiToken() {
+    return { token: 'demo-local-token-only' };
+  },
+  async saveLocalRestApiConfig() {
+    return {
+      config: {
+        enabled: true,
+        bindHost: '127.0.0.1' as const,
+        requireToken: true,
+        hasToken: true,
+        tokenMasked: 'pdd_****demo',
+        allowedOrigins: [],
+      },
+    };
+  },
+  async listApiCallLogs() {
+    return [];
+  },
+  async clearApiCallLogs() {
+    return { clearedCount: 0 };
+  },
+
+  async probeWorkbench() {
+    return {
+      platform: 'win32',
+      checkedAt: new Date().toISOString(),
+      executablePath: null,
+      windows: [],
+      cdpEndpoints: [],
+      uiaAvailable: false,
+      recommendedChannel: 'browser' as const,
+      diagnostics: ['在线演示模式：本地运行 Electron 桌面外挂后可探测真实拼多多商家工作台窗口'],
+    };
+  },
+  async listWorkbenchWindows() {
+    return { windows: [] };
+  },
+  async launchWorkbenchCdp() {
+    return { launched: false, message: '请在本地 Windows 桌面版中使用' };
+  },
+  async captureWorkbenchPage() {
+    throw new Error('在线演示版无法读取本机拼多多商家工作台窗口');
+  },
+
+  async listAttributeTemplates(): Promise<AttributeTemplate[]> {
+    const now = new Date().toISOString();
+    return DEFAULT_ATTRIBUTE_TEMPLATES.map((a) => ({
+      ...a,
+      createdAt: now,
+      updatedAt: now,
+    }));
+  },
+  async saveAttributeTemplate(
+    tpl: Omit<AttributeTemplate, 'id' | 'createdAt' | 'updatedAt'> & {
+      id?: string;
+    },
+  ): Promise<AttributeTemplate> {
+    const now = new Date().toISOString();
+    return {
+      ...tpl,
+      id: tpl.id || `attr-tpl-${Math.random().toString(36).slice(2, 8)}`,
+      createdAt: now,
+      updatedAt: now,
+    };
+  },
+  async deleteAttributeTemplate() {
+    return { deleted: true };
+  },
+
+  async listColorTemplates(): Promise<ColorTemplate[]> {
+    const now = new Date().toISOString();
+    return DEFAULT_COLOR_TEMPLATES.map((c) => ({
+      ...c,
+      createdAt: now,
+      updatedAt: now,
+    }));
+  },
+  async saveColorTemplate(
+    tpl: Omit<ColorTemplate, 'id' | 'createdAt' | 'updatedAt'> & {
+      id?: string;
+    },
+  ): Promise<ColorTemplate> {
+    const now = new Date().toISOString();
+    return {
+      ...tpl,
+      id: tpl.id || `color-tpl-${Math.random().toString(36).slice(2, 8)}`,
+      createdAt: now,
+      updatedAt: now,
+    };
+  },
+  async deleteColorTemplate() {
+    return { deleted: true };
+  },
+
+  async listPriceTemplates(): Promise<PriceTemplate[]> {
+    const now = new Date().toISOString();
+    return DEFAULT_PRICE_TEMPLATES.map((p) => ({
+      ...p,
+      createdAt: now,
+      updatedAt: now,
+    }));
+  },
+  async savePriceTemplate(
+    tpl: Omit<PriceTemplate, 'id' | 'createdAt' | 'updatedAt'> & {
+      id?: string;
+    },
+  ): Promise<PriceTemplate> {
+    const now = new Date().toISOString();
+    return {
+      ...tpl,
+      id: tpl.id || `price-tpl-${Math.random().toString(36).slice(2, 8)}`,
+      createdAt: now,
+      updatedAt: now,
+    };
+  },
+  async deletePriceTemplate() {
+    return { deleted: true };
+  },
+
+  async listKnowledgeSources(): Promise<KnowledgeSource[]> {
+    return [];
+  },
+  async createSampleKnowledge() {
+    return { rootDir: 'demo://knowledge-sample' };
+  },
+  async importKnowledgeFolder() {
+    throw new Error('在线演示版无法扫描本机文件夹，请在本地运行使用');
+  },
+  async resyncKnowledgeSource() {
+    throw new Error('在线演示版无法同步本机文件夹');
+  },
+  async deleteKnowledgeSource() {
+    return { deleted: true };
+  },
+  async listKnowledgeItems(): Promise<KnowledgeItem[]> {
+    return [];
+  },
+  async saveKnowledgeItem(
+    item: Omit<KnowledgeItem, 'id' | 'createdAt' | 'updatedAt'> & {
+      id?: string;
+    },
+  ): Promise<KnowledgeItem> {
+    const now = new Date().toISOString();
+    return {
+      ...item,
+      id: item.id || `kb-${Math.random().toString(36).slice(2, 8)}`,
+      createdAt: now,
+      updatedAt: now,
+    };
+  },
+  async updateKnowledgeItem(id: string, patch: Partial<KnowledgeItem>) {
+    const now = new Date().toISOString();
+    return {
+      id,
+      sourceId: null,
+      sourceFile: '',
+      sourceKind: 'manual' as const,
+      styleCode: '',
+      name: '示例知识条目',
+      brand: '苹果',
+      models: [],
+      colors: [],
+      material: '',
+      craft: [],
+      styles: [],
+      sellingPoints: [],
+      attributes: {},
+      costPrice: null,
+      suggestedPrice: null,
+      imagePaths: [],
+      rawText: '',
+      tags: [],
+      enabled: true,
+      createdAt: now,
+      updatedAt: now,
+      ...patch,
+    };
+  },
+  async deleteKnowledgeItem() {
+    return { deleted: true };
+  },
+  async searchKnowledge() {
+    return { items: [], refs: [] };
+  },
+  async convertKnowledgeToProducts() {
+    return { products: [] };
+  },
+  async batchRestoreProducts(items: ProductItem[]) {
+    const state = loadState();
+    let restoredCount = 0;
+    for (const item of items) {
+      if (!item?.id) continue;
+      const idx = state.products.findIndex((p) => p.id === item.id);
+      if (idx >= 0) state.products[idx] = item;
+      else state.products.unshift(item);
+      restoredCount++;
+    }
+    saveState(state);
+    return { restoredCount };
+  },
+  async approveReviewProduct(id: string) {
+    const state = loadState();
+    const product = state.products.find((p) => p.id === id) || null;
+    const task =
+      state.tasks.find((t) => t.productId === id && t.status === 'paused_review') ||
+      null;
+    if (task) {
+      task.status = 'queued';
+      task.currentStep = '人工复核已确认，等待队列执行';
+      task.errorMessage = null;
+    }
+    if (product) {
+      product.status = task ? 'queued' : 'ready';
+      product.lastError = null;
+    }
+    saveState(state);
+    if (task) simulateQueueProgress([task.id], task.shopId);
+    return { task, product };
+  },
+  async approveReviewTask(taskId: string) {
+    const state = loadState();
+    const task = state.tasks.find((t) => t.id === taskId);
+    if (!task) throw new Error('任务不存在');
+    task.status = 'queued';
+    task.currentStep = '人工复核已确认，等待队列执行';
+    task.errorMessage = null;
+    const prod = state.products.find((p) => p.id === task.productId);
+    if (prod) {
+      prod.status = 'queued';
+      prod.lastError = null;
+    }
+    saveState(state);
+    simulateQueueProgress([task.id], task.shopId);
+    return task;
+  },
+  async confirmVerifiedProduct(id: string) {
+    const state = loadState();
+    const prod = state.products.find((p) => p.id === id);
+    if (!prod) throw new Error('商品不存在');
+    prod.status = 'draft_saved';
+    prod.lastError = null;
+    const task = prod.lastTaskId
+      ? state.tasks.find((t) => t.id === prod.lastTaskId)
+      : null;
+    if (task && task.status === 'pending_verify') {
+      task.status = 'succeeded';
+      task.verified = true;
+      task.errorMessage = null;
+      task.currentStep = '人工核实已存入草稿箱';
+    }
+    saveState(state);
+    return prod;
+  },
+  async enqueueMultiShop(payload: {
+    groups: Array<{ shopId: string; productIds: string[] }>;
+    headless?: boolean;
+  }) {
+    const allTasks: QueueTask[] = [];
+    for (const g of payload.groups) {
+      const res = await demoApi.enqueueProducts({
+        productIds: g.productIds,
+        shopId: g.shopId,
+        headless: payload.headless,
+      });
+      allTasks.push(...res.tasks);
+    }
+    return { tasks: allTasks };
+  },
+  async extractTemplateFromKnowledge() {
+    throw new Error('在线演示版请先在本地导入知识库');
   },
 };
 

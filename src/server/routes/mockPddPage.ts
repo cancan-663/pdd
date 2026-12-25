@@ -70,6 +70,37 @@ export function createMockPddRouter(): express.Router {
         <label>材质</label>
         <input type="text" data-attr-key="材质" />
       </div>
+      <div>
+        <label>保护套质地</label>
+        <input type="text" data-attr-key="保护套质地" />
+      </div>
+      <div>
+        <label>款式</label>
+        <select data-attr-key="款式">
+          <option value="">请选择</option>
+          <option value="全包">全包</option>
+          <option value="半包">半包</option>
+          <option value="支架款">支架款</option>
+          <option value="磁吸款">磁吸款</option>
+          <option value="保护壳">保护壳</option>
+        </select>
+      </div>
+      <div>
+        <label>风格</label>
+        <input type="text" data-attr-key="风格" />
+      </div>
+      <div>
+        <label>流行元素</label>
+        <input type="text" data-attr-key="流行元素" />
+      </div>
+      <div>
+        <label>功能</label>
+        <input type="text" data-attr-key="功能" />
+      </div>
+      <div>
+        <label>是否支持磁吸</label>
+        <input type="text" data-attr-key="是否支持磁吸" />
+      </div>
     </div>
 
     <div class="carousel">
@@ -124,10 +155,10 @@ export function createMockPddRouter(): express.Router {
       const data = JSON.parse(raw);
       const wrap = document.getElementById('sku-table-wrap');
       const rows = data.skus.slice(0, 30).map(s =>
-        '<tr><td>' + s.variantName + '</td><td>' + s.modelName + '</td><td>¥' + s.groupPrice + '</td><td>¥' + s.singlePrice + '</td><td>' + s.stock + '</td><td>' + s.skuCode + '</td></tr>'
+        '<tr><td>' + s.variantName + '</td><td>' + s.modelName + '</td><td>¥' + s.groupPrice + '</td><td>¥' + s.singlePrice + '</td><td>¥' + (s.marketPrice || '') + '</td><td>' + s.stock + '</td><td>' + s.skuCode + '</td></tr>'
       ).join('');
       wrap.innerHTML = '<div style="font-size:12px;color:#059669;margin-top:8px;">已生成 ' + data.variants.length + ' 款式 / ' + data.skus.length + ' 条 SKU（下方展示前30条）</div>' +
-        '<table><thead><tr><th>款式</th><th>适用机型</th><th>团购价</th><th>单买价</th><th>库存</th><th>商家编码</th></tr></thead><tbody>' + rows + '</tbody></table>';
+        '<table><thead><tr><th>款式</th><th>适用机型</th><th>团购价</th><th>单买价</th><th>市场参考价</th><th>库存</th><th>商家编码</th></tr></thead><tbody>' + rows + '</tbody></table>';
     }
 
     function saveDraft() {

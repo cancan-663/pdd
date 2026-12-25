@@ -1,12 +1,14 @@
 import path from 'node:path';
 import type { Locator, Page } from 'playwright';
 import type {
+  AttributeTemplate,
   CaseTemplate,
   PddSelectorConfig,
   ProductItem,
   Shop,
 } from '../../shared/types.js';
 import { SCREENSHOTS_DIR } from '../paths.js';
+import { resolveEffectiveAttributesAndLogistics } from '../services/skuGenerator.js';
 import { browserManager } from './browserManager.js';
 
 export class AuthOrCaptchaRequiredError extends Error {
@@ -29,6 +31,10 @@ export interface PublishDraftResult {
   draftUrl: string;
   screenshotPath: string;
   verified: boolean;
+  skuComplete: boolean;
+  skuFilledCount: number;
+  skuTotalCount: number;
+  skuWarning?: string | null;
 }
 
 export interface DomProbeElement {
@@ -216,13 +222,156 @@ export async function executePublishToDraft(params: {
   shop: Shop;
   product: ProductItem;
   template: CaseTemplate;
+  attributeTemplate?: AttributeTemplate | null;
   config: PddSelectorConfig;
   headless: boolean;
   callbacks: AdapterCallbacks;
 }): Promise<PublishDraftResult> {
-  const { taskId, shop, product, template, config, headless, callbacks } = params;
-
+  const {
+    taskId,
+    shop,
+    product,
+    template,
+    attributeTemplate = null,
+    config,
+    headless,
+    callbacks,
+  } = params;
   const page = await browserManager.getPrimaryPage(shop, { headless });
+  return fillPublishFormOnPage({
+    page,
+    taskId,
+    shop,
+    product,
+    template,
+    attributeTemplate,
+    config,
+    skipNavigateIfAlreadyOnPublish: false,
+    callbacks,
+  });
+}
+
+/**
+ * 增强型拼多多商品属性自动填入：
+ * 1) 优先匹配标准 data-attr-key / aria-label 的 input 或 select；
+ * 2) 兼容真实拼多多后台表单行（按可见标签名邻近定位 input / combobox / 下拉选项 / 多选标签）。
+ */
+async function fillSingleAttributeField(
+  page: Page,
+  attrName: string,
+  attrValue: string,
+): Promise<boolean> {
+  const safeName = attrName.replace(/"/g, '\\"');
+  const direct = page
+    .locator(
+      `[data-attr-key="${safeName}"], input[aria-label="${safeName}"], select[aria-label="${safeName}"]`,
+    )
+    .first();
+
+  if ((await direct.count()) > 0) {
+    const tag = await direct.evaluate((el) => el.tagName.toLowerCase());
+    if (tag === 'select') {
+      await direct
+        .selectOption({ label: attrValue })
+        .catch(() => direct.selectOption(attrValue))
+        .catch(() => {});
+      return true;
+    }
+    await direct.fill(attrValue);
+    return true;
+  }
+
+  // 真实后台表单行：按标签文本邻近查找控件
+  const rowContainer = page
+    .locator(
+      `xpath=//*[self::label or self::span or self::div][normalize-space(text())="${safeName}" or normalize-space(text())="${safeName}:" or normalize-space(text())="${safeName}："]/ancestor::*[.//input or .//select or .//*[@role="combobox"]][1]`,
+    )
+    .first();
+
+  if ((await rowContainer.count()) === 0) return false;
+
+  const selectEl = rowContainer.locator('select').first();
+  if ((await selectEl.count()) > 0) {
+    await selectEl
+      .selectOption({ label: attrValue })
+      .catch(() => selectEl.selectOption(attrValue))
+      .catch(() => {});
+    return true;
+  }
+
+  const comboOrInput = rowContainer
+    .locator('[role="combobox"], input:not([type="hidden"]):not([type="file"])')
+    .first();
+  if ((await comboOrInput.count()) > 0) {
+    const readonlyAttr = await comboOrInput.getAttribute('readonly');
+    const isCombobox =
+      (await comboOrInput.getAttribute('role')) === 'combobox' ||
+      readonlyAttr !== null;
+
+    if (!isCombobox) {
+      await comboOrInput.fill(attrValue);
+      return true;
+    }
+
+    // 下拉单选或多选（以 / 分隔）
+    const parts = attrValue
+      .split(/[/、,，]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    let anyPicked = false;
+    for (const part of parts.slice(0, 3)) {
+      await comboOrInput.click().catch(() => {});
+      await page.waitForTimeout(250);
+      const opt = page
+        .locator(
+          `[role="option"]:has-text("${part}"), li:has-text("${part}"), [class*="dropdown"] *:has-text("${part}")`,
+        )
+        .first();
+      if ((await opt.count()) > 0 && (await opt.isVisible().catch(() => false))) {
+        await opt.click().catch(() => {});
+        anyPicked = true;
+        await page.waitForTimeout(200);
+      }
+    }
+    return anyPicked;
+  }
+
+  return false;
+}
+
+/**
+ * 在已有 Playwright Page（既可以是独立浏览器页，也可以是 CDP 附着到的拼多多商家工作台标签页）
+ * 上执行全字段填表并保存草稿。
+ */
+export async function fillPublishFormOnPage(params: {
+  page: Page;
+  taskId: string;
+  shop: Shop;
+  product: ProductItem;
+  template: CaseTemplate;
+  attributeTemplate?: AttributeTemplate | null;
+  config: PddSelectorConfig;
+  skipNavigateIfAlreadyOnPublish?: boolean;
+  callbacks: AdapterCallbacks;
+}): Promise<PublishDraftResult> {
+  const {
+    page,
+    taskId,
+    shop,
+    product,
+    template,
+    attributeTemplate = null,
+    config,
+    skipNavigateIfAlreadyOnPublish = false,
+    callbacks,
+  } = params;
+
+  const effective = resolveEffectiveAttributesAndLogistics({
+    template,
+    attributeTemplate,
+    aiSuggestedAttributes: product.recognitionResult?.suggestedAttributes,
+    productAttributesOverride: product.attributesOverride,
+  });
 
   const captureShot = async (suffix: string): Promise<string> => {
     const fileName = `${taskId}_${suffix}.png`;
@@ -231,13 +380,24 @@ export async function executePublishToDraft(params: {
     return fullPath;
   };
 
-  // 1. 打开发布页
-  callbacks.onStep('打开发布新商品页面', 10, `正在前往 ${config.publishUrl}`);
-  await page.goto(config.publishUrl, {
-    waitUntil: 'domcontentloaded',
-    timeout: 35000,
-  });
-  await page.waitForTimeout(1200);
+  // 1. 打开发布页（若工作台当前已经停留在发布页则可直接原地填表）
+  const currentUrl = page.url();
+  const alreadyOnPublish =
+    skipNavigateIfAlreadyOnPublish &&
+    (currentUrl.includes('goods_add') ||
+      currentUrl.includes('goods_edit') ||
+      currentUrl.includes('publish'));
+
+  if (!alreadyOnPublish) {
+    callbacks.onStep('打开发布新商品页面', 10, `正在前往 ${config.publishUrl}`);
+    await page.goto(config.publishUrl, {
+      waitUntil: 'domcontentloaded',
+      timeout: 35000,
+    });
+    await page.waitForTimeout(1200);
+  } else {
+    callbacks.onStep('复用工作台当前发布页', 12, `当前页面: ${currentUrl}`);
+  }
 
   // 检测登录跳转或验证码
   await assertNoAuthOrCaptcha(page, config);
@@ -251,7 +411,7 @@ export async function executePublishToDraft(params: {
   );
   if (categoryInput) {
     const leafCategory =
-      template.categoryPath[template.categoryPath.length - 1] || '手机保护套/壳';
+      effective.categoryPath[effective.categoryPath.length - 1] || '手机保护套/壳';
     callbacks.onLog('info', `检测到类目搜索框，自动输入类目: ${leafCategory}`);
     await categoryInput.locator.fill(leafCategory);
     await page.waitForTimeout(700);
@@ -300,22 +460,21 @@ export async function executePublishToDraft(params: {
   await titleMatch.locator.fill(product.title);
   callbacks.onLog('info', `已填写商品标题 (${product.title.length} 字)`);
 
-  // 填写可选基础属性（支持标准页面 data-attr-key 或标签邻近输入框）
-  const mergedAttrs = {
-    ...template.attributes,
-    ...product.attributesOverride,
-  };
-  for (const [attrName, attrValue] of Object.entries(mergedAttrs)) {
+  // 填写基础属性（按分层优先级合并，支持输入框/下拉框/真实后台标签邻近定位）
+  let filledAttrCount = 0;
+  for (const [attrName, attrValue] of Object.entries(effective.attributes)) {
     try {
-      const attrInput = page
-        .locator(`[data-attr-key="${attrName}"], input[aria-label="${attrName}"]`)
-        .first();
-      if ((await attrInput.count()) > 0) {
-        await attrInput.fill(attrValue);
-      }
+      const ok = await fillSingleAttributeField(page, attrName, attrValue);
+      if (ok) filledAttrCount++;
     } catch {
       // 属性非强制阻塞点，记录告警继续
     }
+  }
+  if (Object.keys(effective.attributes).length > 0) {
+    callbacks.onLog(
+      'info',
+      `商品属性写入完成（成功匹配 ${filledAttrCount}/${Object.keys(effective.attributes).length} 项）`,
+    );
   }
 
   // 4. 上传轮播主图（使用已合规缓存图）
@@ -352,6 +511,11 @@ export async function executePublishToDraft(params: {
     .count()
     .then((c) => c > 0);
 
+  let skuComplete = false;
+  let skuFilledCount = 0;
+  const skuTotalCount = activeSkus.length;
+  let skuWarning: string | null = null;
+
   if (isMockPage) {
     // 演练页或自定义桥接模式：直接逐项填充表单并上传 SKU 图
     await page.locator('#mock-pdd-sku-json').fill(
@@ -365,12 +529,15 @@ export async function executePublishToDraft(params: {
       }),
     );
     await page.locator('#mock-pdd-apply-sku-btn').click();
+    skuComplete = true;
+    skuFilledCount = skuTotalCount;
     callbacks.onLog(
       'info',
       `已写入 ${activeVariants.length} 个款式与 ${activeSkus.length} 条双规格 SKU 报价/编码`,
     );
   } else {
-    // 真实拼多多发布页双规格填写尝试
+    // 真实拼多多发布页双规格填写尝试：
+    // 仅触发展开规格区，在未确认逐条写入全部价格和库存前明确标注「规格报价待核对」，绝不误报已完成
     const addSpecBtn = await findFirstLocator(
       page,
       getFieldSelectors(config, 'spec_add_btn'),
@@ -382,8 +549,16 @@ export async function executePublishToDraft(params: {
     } else {
       callbacks.onLog(
         'warn',
-        '未检测到「添加规格」按钮，请在选择器校准工作台补充真实店铺 SKU 区选择器',
+        '未检测到「添加规格」按钮，请在页面校准配置中补充真实店铺 SKU 区定位规则',
       );
+    }
+    if (skuTotalCount > 0) {
+      skuComplete = false;
+      skuFilledCount = 0;
+      skuWarning = `已填写基础信息，${skuTotalCount} 条规格报价待核对`;
+      callbacks.onLog('warn', skuWarning);
+    } else {
+      skuComplete = true;
     }
   }
 
@@ -416,7 +591,7 @@ export async function executePublishToDraft(params: {
   );
   if (shippingSelect) {
     const tplName =
-      shop.defaultShippingTemplate || template.shippingTemplate || '全国包邮模板';
+      shop.defaultShippingTemplate || effective.shippingTemplate || '全国包邮模板';
     try {
       const tagName = await shippingSelect.locator.evaluate((el) =>
         el.tagName.toLowerCase(),
@@ -458,8 +633,14 @@ export async function executePublishToDraft(params: {
   );
   const shot = await captureShot('saved_ok');
 
-  if (toastMatched) {
+  const verified = Boolean(toastMatched);
+  if (verified && skuComplete) {
     callbacks.onLog('success', `成功保存到草稿箱（命中提示: ${toastMatched}）`);
+  } else if (verified && !skuComplete) {
+    callbacks.onLog(
+      'warn',
+      `草稿已触发保存，但 ${skuWarning || '多规格价格与库存待核对'}`,
+    );
   } else {
     callbacks.onLog(
       'warn',
@@ -468,13 +649,21 @@ export async function executePublishToDraft(params: {
   }
 
   callbacks.onStep(
-    toastMatched ? '已加入草稿箱' : '已点击保存（待核实）',
+    verified && skuComplete
+      ? '已存草稿'
+      : !skuComplete
+        ? skuWarning || `已填写基础信息，${skuTotalCount} 条规格报价待核对`
+        : '已点击保存，等待平台确认（待核实）',
     100,
   );
   return {
     draftUrl: page.url(),
     screenshotPath: shot,
-    verified: Boolean(toastMatched),
+    verified,
+    skuComplete,
+    skuFilledCount,
+    skuTotalCount,
+    skuWarning,
   };
 }
 

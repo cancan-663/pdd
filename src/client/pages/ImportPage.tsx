@@ -10,10 +10,18 @@ import {
   ChevronDown,
   ChevronUp,
   Loader2,
+  AlertTriangle,
+  RotateCcw,
+  CheckCircle2,
 } from 'lucide-react';
 import type {
+  AttributeTemplate,
   CaseTemplate,
+  ColorApplyMode,
+  ColorTemplate,
   ImageFitMode,
+  ImportTitleMode,
+  PriceTemplate,
   ScanFolderPreviewItem,
   Shop,
 } from '@shared/types';
@@ -24,6 +32,9 @@ import { cleanLocalPathInput } from '../utils/format';
 
 interface Props {
   templates: CaseTemplate[];
+  attributeTemplates: AttributeTemplate[];
+  colorTemplates: ColorTemplate[];
+  priceTemplates: PriceTemplate[];
   shops: Shop[];
   defaultShopId: string;
   onImportDone: () => Promise<void>;
@@ -45,6 +56,9 @@ function loadRecentDirs(): string[] {
 
 export function ImportPage({
   templates,
+  attributeTemplates,
+  colorTemplates,
+  priceTemplates,
   shops,
   defaultShopId,
   onImportDone,
@@ -56,15 +70,28 @@ export function ImportPage({
   const [items, setItems] = useState<ScanFolderPreviewItem[]>([]);
   const [selectedPaths, setSelectedPaths] = useState<Set<string>>(new Set());
   const [templateId, setTemplateId] = useState(templates[0]?.id || '');
+  const [attributeTemplateId, setAttributeTemplateId] = useState('');
+  const [colorTemplateId, setColorTemplateId] = useState('');
+  const [colorApplyMode, setColorApplyMode] = useState<ColorApplyMode>('match_existing');
+  const [priceTemplateId, setPriceTemplateId] = useState('');
+  const [defaultCostPrice, setDefaultCostPrice] = useState('');
   const [targetShopId, setTargetShopId] = useState(
     defaultShopId || shops[0]?.id || '',
   );
   const [duplicateMode, setDuplicateMode] = useState<'skip' | 'overwrite' | 'copy'>('skip');
   const [fitMode, setFitMode] = useState<ImageFitMode>('white');
+  const [autoRecognize, setAutoRecognize] = useState(true);
+  const [titleGenerateMode, setTitleGenerateMode] =
+    useState<ImportTitleMode>('fill_blank');
   const [picking, setPicking] = useState(false);
   const [scanning, setScanning] = useState(false);
   const [importing, setImporting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [lastImportReport, setLastImportReport] = useState<{
+    importedCount: number;
+    skipped: Array<{ folderPath: string; folderName: string; reason: string }>;
+    failed: Array<{ folderPath: string; folderName: string; error: string }>;
+  } | null>(null);
 
   useEffect(() => {
     void api.getDefaultSamplePath().then((r) => {
@@ -158,31 +185,54 @@ export function ImportPage({
     }
   };
 
-  const handleCommit = async () => {
-    if (selectedPaths.size === 0) {
+  const handleCommit = async (retryPaths?: string[]) => {
+    const targetPaths = retryPaths || Array.from(selectedPaths);
+    if (targetPaths.length === 0) {
       toast.warning('请至少勾选 1 个款式文件夹');
       return;
     }
     if (!templateId) {
-      toast.warning('请选择要套用的手机壳模板');
+      toast.warning('请选择要套用的商品模板');
       return;
     }
     setImporting(true);
     setError(null);
     try {
+      const parsedCost = Number(defaultCostPrice);
       const res = await api.commitImport({
-        folderPaths: Array.from(selectedPaths),
+        folderPaths: targetPaths,
         rootDir: cleanLocalPathInput(rootDir),
         templateId,
+        attributeTemplateId: attributeTemplateId || undefined,
+        colorTemplateId: colorTemplateId || undefined,
+        colorApplyMode,
+        priceTemplateId: priceTemplateId || undefined,
+        defaultCostPrice:
+          Number.isFinite(parsedCost) && parsedCost > 0 ? parsedCost : null,
         targetShopId: targetShopId || null,
         duplicateMode,
         fitMode,
+        autoRecognize,
+        autoGenerateTitle: titleGenerateMode !== 'keep_original',
+        titleGenerateMode,
       });
-      const skipNote = res.skippedCount ? `，跳过 ${res.skippedCount} 个已存在款` : '';
-      toast.success(
-        `成功导入 ${res.imported.length} 款手机壳${skipNote}`,
-      );
-      await onImportDone();
+      const failedList = res.failed || [];
+      const skippedList = res.skipped || [];
+      const skipNote = res.skippedCount ? `，跳过 ${res.skippedCount} 款` : '';
+      if (failedList.length > 0) {
+        setLastImportReport({
+          importedCount: res.imported.length,
+          skipped: skippedList,
+          failed: failedList,
+        });
+        toast.warning(
+          `已保留成功导入的 ${res.imported.length} 款${skipNote}，另有 ${failedList.length} 款失败可单独重试`,
+        );
+      } else {
+        setLastImportReport(null);
+        toast.success(`成功导入 ${res.imported.length} 款手机壳${skipNote}`);
+        await onImportDone();
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       setError(msg);
@@ -351,7 +401,7 @@ export function ImportPage({
               <ul className="space-y-1.5 list-disc list-inside leading-relaxed">
                 <li>Windows 右键文件夹「复制文件地址」直接粘贴，系统会自动去除首尾引号</li>
                 <li>文件夹名支持「款号_款式名」或直接写款式名，输入后按 Enter 即可扫描</li>
-                <li>Excel 支持列：<code>文件夹名 / 款号</code>、<code>标题</code>、<code>拼单价 / 基准价</code>、<code>模板</code>、<code>店铺</code>、<code>备注</code></li>
+                <li>Excel 支持列：<code>文件夹名 / 款号</code>、<code>标题</code>、<code>拼单价 / 基准价</code>、<code>拿货价</code>、<code>模板</code>、<code>属性模板</code>、<code>颜色模板</code>、<code>价格模板</code>、<code>店铺</code>、<code>备注</code></li>
                 <li>若某行在 Excel 中指定了模板或店铺名，将优先覆盖下方默认选项</li>
               </ul>
             </div>
@@ -361,6 +411,84 @@ export function ImportPage({
         {error && (
           <div className="px-4 py-2.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-xs font-medium">
             {error}
+          </div>
+        )}
+
+        {lastImportReport && (
+          <div className="p-4 rounded-xl bg-amber-50/80 border border-amber-200 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-sm font-semibold text-[#182336]">
+                <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+                <span>
+                  本次导入部分完成：成功 {lastImportReport.importedCount} 款
+                  {lastImportReport.skipped.length > 0
+                    ? ` · 跳过 ${lastImportReport.skipped.length} 款`
+                    : ''}
+                  {lastImportReport.failed.length > 0
+                    ? ` · 失败 ${lastImportReport.failed.length} 款`
+                    : ''}
+                </span>
+              </div>
+              <div className="flex items-center gap-2">
+                {lastImportReport.failed.length > 0 && (
+                  <button
+                    type="button"
+                    disabled={importing}
+                    onClick={() =>
+                      void handleCommit(
+                        lastImportReport.failed.map((f) => f.folderPath),
+                      )
+                    }
+                    className="btn-primary inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    仅重试失败的 {lastImportReport.failed.length} 款
+                  </button>
+                )}
+                {lastImportReport.importedCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => void onImportDone()}
+                    className="btn-secondary inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-medium"
+                  >
+                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
+                    查看已导入商品
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {lastImportReport.failed.length > 0 && (
+              <div className="space-y-1.5">
+                <div className="text-xs font-semibold text-rose-700">失败项明细：</div>
+                <div className="bg-white rounded-lg border border-rose-200/80 divide-y divide-slate-100 max-h-40 overflow-y-auto">
+                  {lastImportReport.failed.map((f) => (
+                    <div
+                      key={f.folderPath}
+                      className="px-3 py-2 text-xs flex items-center justify-between gap-3"
+                    >
+                      <span className="font-mono font-semibold text-slate-800 shrink-0">
+                        {f.folderName}
+                      </span>
+                      <span className="text-rose-700 truncate">{f.error}</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {lastImportReport.skipped.length > 0 && (
+              <div className="space-y-1">
+                <div className="text-xs font-semibold text-slate-700">
+                  已跳过项（{lastImportReport.skipped.length} 款）：
+                </div>
+                <div className="text-xs text-[#54657A]">
+                  {lastImportReport.skipped
+                    .map((s) => `${s.folderName}（${s.reason}）`)
+                    .join('；')}
+                </div>
+              </div>
+            )}
           </div>
         )}
       </div>
@@ -420,11 +548,31 @@ export function ImportPage({
                   </option>
                 ))}
               </select>
+              <label className="inline-flex items-center gap-1.5 text-xs text-slate-700 font-medium px-2.5 py-1.5 rounded-lg bg-white border border-slate-200 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={autoRecognize}
+                  onChange={(e) => setAutoRecognize(e.target.checked)}
+                />
+                识别型号
+              </label>
+              <select
+                value={titleGenerateMode}
+                onChange={(e) =>
+                  setTitleGenerateMode(e.target.value as ImportTitleMode)
+                }
+                className="select-base pl-2.5 py-1.5 text-xs font-medium"
+                title="当 Excel 表格中已经填好商品标题时的处理规则"
+              >
+                <option value="fill_blank">标题：仅补充空白标题（默认）</option>
+                <option value="keep_original">标题：保留全部原始标题</option>
+                <option value="overwrite_all">标题：重新生成全部标题</option>
+              </select>
               <button
                 type="button"
                 onClick={() => void handleCommit()}
                 disabled={importing || selectedPaths.size === 0}
-                className="btn-primary inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-semibold disabled:opacity-50 tabular-nums"
+                className="btn-primary inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-semibold disabled:opacity-50 tabular-nums"
               >
                 {importing ? (
                   <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -436,6 +584,71 @@ export function ImportPage({
                   : `导入到工作台 (${selectedPaths.size})`}
               </button>
             </div>
+          </div>
+
+          {/* 三大子模板独立覆盖 & 成本价配置条 */}
+          <div className="px-4 py-2.5 border-b border-slate-200/70 bg-white flex flex-wrap items-center gap-2 text-xs">
+            <span className="font-semibold text-slate-600 shrink-0">
+              子模板覆盖（留空沿用总模板绑定）：
+            </span>
+            <select
+              value={attributeTemplateId}
+              onChange={(e) => setAttributeTemplateId(e.target.value)}
+              className="select-base pl-2.5 py-1 text-xs"
+            >
+              <option value="">属性模板：沿用总模板</option>
+              {attributeTemplates.map((a) => (
+                <option key={a.id} value={a.id}>
+                  属性：{a.name}
+                </option>
+              ))}
+            </select>
+            <select
+              value={colorTemplateId}
+              onChange={(e) => setColorTemplateId(e.target.value)}
+              className="select-base pl-2.5 py-1 text-xs"
+            >
+              <option value="">颜色模板：沿用总模板</option>
+              {colorTemplates.map((c) => (
+                <option key={c.id} value={c.id}>
+                  颜色：{c.name}
+                </option>
+              ))}
+            </select>
+            <select
+              value={colorApplyMode}
+              onChange={(e) =>
+                setColorApplyMode(e.target.value as ColorApplyMode)
+              }
+              className="select-base pl-2 py-1 text-xs"
+              title="颜色模板与本地 SKU 图的结合模式"
+            >
+              <option value="match_existing">颜色：仅匹配SKU图</option>
+              <option value="match_and_fill">颜色：匹配+补齐色</option>
+              <option value="replace_all">颜色：按模板重置</option>
+            </select>
+            <select
+              value={priceTemplateId}
+              onChange={(e) => setPriceTemplateId(e.target.value)}
+              className="select-base pl-2.5 py-1 text-xs"
+            >
+              <option value="">价格模板：沿用总模板</option>
+              {priceTemplates.map((p) => (
+                <option key={p.id} value={p.id}>
+                  价格：{p.name}
+                </option>
+              ))}
+            </select>
+            <input
+              type="number"
+              step="0.5"
+              min="0"
+              value={defaultCostPrice}
+              onChange={(e) => setDefaultCostPrice(e.target.value)}
+              placeholder="统一拿货成本 ¥（可选）"
+              className="input-base px-2.5 py-1 text-xs w-36"
+              title="搭配成本公式型价格模板使用时自动按拿货价算拼单价"
+            />
           </div>
 
           <div className="overflow-x-auto">

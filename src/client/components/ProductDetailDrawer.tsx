@@ -22,16 +22,24 @@ import {
   Loader2,
   FolderSync,
   Link2,
+  Info,
+  Play,
 } from 'lucide-react';
 import type {
+  AttributeTemplate,
   CaseTemplate,
+  ColorApplyMode,
+  ColorTemplate,
+  DeviceModel,
   ImageAsset,
   ImageFitMode,
+  PriceTemplate,
   ProductItem,
   ProductSku,
   ProductVariant,
   Shop,
 } from '@shared/types';
+import { explainSkuPrice } from '@shared/priceExplain';
 import { api, fileUrl } from '../api/client';
 import { ProductStatusBadge } from './StatusBadge';
 import { AppCheckbox } from './AppCheckbox';
@@ -48,6 +56,10 @@ import { checkProductPreflight } from '../utils/preflight';
 interface Props {
   product: ProductItem | null;
   templates: CaseTemplate[];
+  attributeTemplates: AttributeTemplate[];
+  colorTemplates: ColorTemplate[];
+  priceTemplates: PriceTemplate[];
+  models?: DeviceModel[];
   shops: Shop[];
   onClose: () => void;
   onUpdated: (item: ProductItem) => void;
@@ -73,6 +85,10 @@ interface AttrRow {
 export function ProductDetailDrawer({
   product,
   templates,
+  attributeTemplates,
+  colorTemplates,
+  priceTemplates,
+  models = [],
   shops,
   onClose,
   onUpdated,
@@ -83,6 +99,7 @@ export function ProductDetailDrawer({
   const confirm = useConfirm();
 
   const [draft, setDraft] = useState<ProductItem | null>(null);
+  const [colorMode, setColorMode] = useState<ColorApplyMode>('match_existing');
   const [saving, setSaving] = useState(false);
   const [pushing, setPushing] = useState(false);
   const [busyAction, setBusyAction] = useState('');
@@ -97,6 +114,7 @@ export function ProductDetailDrawer({
   const [previewShowOriginal, setPreviewShowOriginal] = useState(false);
   const [editingVariantId, setEditingVariantId] = useState<string | null>(null);
   const [attrRows, setAttrRows] = useState<AttrRow[]>([]);
+  const [explainSkuId, setExplainSkuId] = useState<string | null>(null);
 
   const lastSavedSnapshotRef = useRef<string>('');
   const currentIdRef = useRef<string | null>(null);
@@ -198,8 +216,12 @@ export function ProductDetailDrawer({
         title: draft.title,
         name: draft.name,
         styleCode: draft.styleCode,
+        attributeTemplateId: draft.attributeTemplateId ?? null,
+        colorTemplateId: draft.colorTemplateId ?? null,
+        priceTemplateId: draft.priceTemplateId ?? null,
         targetShopId: draft.targetShopId,
         baseGroupPrice: draft.baseGroupPrice,
+        costPrice: draft.costPrice ?? null,
         mainImages: draft.mainImages,
         detailImages: draft.detailImages,
         variants: draft.variants,
@@ -262,11 +284,17 @@ export function ProductDetailDrawer({
   if (!draft || !preflight) return null;
 
   const activeTpl = templates.find((t) => t.id === draft.templateId) || null;
+  const activePriceTpl =
+    priceTemplates.find(
+      (p) => p.id === (draft.priceTemplateId || activeTpl?.priceTemplateId || ''),
+    ) || null;
   const activeSkuCount = draft.skus.filter((s) => s.enabled).length;
   const titleStats = calcPddTitleUnits(draft.title);
   const targetShopId = draft.targetShopId || shops[0]?.id || '';
   const isBusyQueue = draft.status === 'queued' || draft.status === 'running';
-  const unverified = draft.status === 'draft_saved' && Boolean(draft.lastError);
+  const unverified =
+    draft.status === 'pending_verify' ||
+    (draft.status === 'draft_saved' && Boolean(draft.lastError));
 
   const handlePushAfterSave = async () => {
     if (!targetShopId) {
@@ -321,23 +349,55 @@ export function ProductDetailDrawer({
   };
 
   // 「重算价格」严格只重算 SKU 价格，绝不覆盖用户正在编辑的商品标题
-  const handleRecalcPrices = async () => {
+  const handleRecalcPrices = async (overridePriceTplId?: string | null) => {
     if (!draft.templateId) return;
     const currentTitle = draft.title;
     setBusyAction('reprice');
     try {
       const next = await api.applyTemplate(draft.id, {
         templateId: draft.templateId,
+        priceTemplateId:
+          overridePriceTplId !== undefined
+            ? overridePriceTplId
+            : (draft.priceTemplateId ?? null),
+        costPrice: draft.costPrice ?? null,
         preserveCustomTitle: true,
         baseGroupPrice: draft.baseGroupPrice,
-        resetVariantRules: false,
+        resetVariantRules: overridePriceTplId !== undefined,
       });
       syncSnapshot(next);
       if (currentTitle !== next.title) {
         setDraft((prev) => (prev ? { ...prev, title: currentTitle } : prev));
       }
       onUpdated(next);
-      toast.success('已按新基准价重算全部 SKU（标题已保留）');
+      toast.success('已按最新价格模板与成本重算全部 SKU（标题已保留）');
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyAction('');
+    }
+  };
+
+  const handleApplyColorTemplate = async (
+    nextColorTplId: string,
+    mode: ColorApplyMode,
+  ) => {
+    if (!nextColorTplId || !draft.templateId) return;
+    setBusyAction('apply-color');
+    try {
+      const next = await api.applyTemplate(draft.id, {
+        templateId: draft.templateId,
+        colorTemplateId: nextColorTplId,
+        colorApplyMode: mode,
+        applyColorChanges: true,
+        priceTemplateId: draft.priceTemplateId ?? null,
+        costPrice: draft.costPrice ?? null,
+        baseGroupPrice: draft.baseGroupPrice,
+        preserveCustomTitle: true,
+      });
+      syncSnapshot(next);
+      onUpdated(next);
+      toast.success('已套用产品颜色模板并重新生成双规格 SKU');
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err));
     } finally {
@@ -366,19 +426,24 @@ export function ProductDetailDrawer({
     }
   };
 
-  // 纯前端预览重生成，不偷偷写库，点击“保存修改”才生效
+  // 纯前端预览重生成，提供撤销按钮还原原标题
   const handleRebuildTitlePreview = () => {
     if (!activeTpl) {
-      toast.warning('请先绑定一个手机壳模板');
+      toast.warning('请先绑定商品模板');
       return;
     }
+    const prevTitle = draft.title;
     const nextTitle = renderTemplateTitlePreview(
       activeTpl,
       draft.name,
       draft.styleCode,
     );
     setDraft((prev) => (prev ? { ...prev, title: nextTitle } : prev));
-    toast.info('已按模板重生成标题预览（点击「保存修改」后生效）');
+    toast.info('已按模板重生成标题预览（保存后生效）', {
+      actionLabel: '撤销',
+      onAction: () =>
+        setDraft((cur) => (cur ? { ...cur, title: prevTitle } : cur)),
+    });
   };
 
   const toggleVariantEnabled = (variantId: string) => {
@@ -484,7 +549,7 @@ export function ProductDetailDrawer({
   const updateSkuField = (
     skuId: string,
     field: keyof ProductSku,
-    value: string | number | boolean,
+    value: string | number | boolean | undefined,
   ) => {
     setDraft((prev) => {
       if (!prev) return prev;
@@ -605,6 +670,7 @@ export function ProductDetailDrawer({
     rowIdx: number,
     colKey: string,
   ) => {
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
     if (e.key === 'Enter' || e.key === 'ArrowDown') {
       e.preventDefault();
       skuInputRefs.current.get(`${rowIdx + 1}:${colKey}`)?.focus();
@@ -670,21 +736,61 @@ export function ProductDetailDrawer({
             )}
           </div>
           <div className="flex items-center gap-2 shrink-0">
+            {draft.status === 'paused_review' && (
+              <button
+                type="button"
+                onClick={async () => {
+                  try {
+                    const res = await api.approveReviewProduct(draft.id);
+                    if (res.product) {
+                      syncSnapshot(res.product);
+                      onUpdated(res.product);
+                    }
+                    toast.success(`已确认复核并放行「${draft.styleCode}」`);
+                  } catch (err) {
+                    toast.error(err instanceof Error ? err.message : String(err));
+                  }
+                }}
+                className="btn-secondary inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold text-[#995005] border-[#f2d48f] bg-[#fff9eb]"
+              >
+                <Play className="w-3.5 h-3.5" />
+                放行复核
+              </button>
+            )}
+            {unverified && (
+              <button
+                type="button"
+                onClick={async () => {
+                  try {
+                    const updated = await api.confirmVerifiedProduct(draft.id);
+                    syncSnapshot(updated);
+                    onUpdated(updated);
+                    toast.success('已标记为已存草稿');
+                  } catch (err) {
+                    toast.error(err instanceof Error ? err.message : String(err));
+                  }
+                }}
+                className="btn-secondary inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold text-[#09694c] border-[#bee9d7] bg-[#e3f6ee]"
+              >
+                <CheckCircle2 className="w-3.5 h-3.5" />
+                标记已核实
+              </button>
+            )}
             {draft.pddDraftUrl && (
               <button
                 type="button"
                 onClick={() => void onOpenDraft(draft.targetShopId, draft.pddDraftUrl)}
-                className="btn-secondary inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium"
+                className="btn-secondary inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium"
               >
                 <ExternalLink className="w-3.5 h-3.5" />
-                打开草稿
+                打开草稿箱
               </button>
             )}
             <button
               type="button"
               onClick={() => void handleSave()}
               disabled={saving || !isDirty}
-              className="btn-dark inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl text-xs font-medium disabled:opacity-40"
+              className="btn-dark inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-medium disabled:opacity-40"
               title="快捷键 Ctrl+S"
             >
               {saving ? (
@@ -698,8 +804,8 @@ export function ProductDetailDrawer({
               type="button"
               onClick={() => void handlePushAfterSave()}
               disabled={!targetShopId || pushing || isBusyQueue}
-              className="btn-primary inline-flex items-center gap-1.5 px-4 py-1.5 rounded-xl text-xs font-semibold disabled:opacity-45"
-              title={isDirty ? '将自动先保存修改再加入草稿箱队列' : ''}
+              className="btn-primary inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg text-xs font-semibold disabled:opacity-45"
+              title={isDirty ? '将自动先保存修改再加入草稿队列' : ''}
             >
               {pushing ? (
                 <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -709,12 +815,12 @@ export function ProductDetailDrawer({
               {pushing
                 ? '提交中...'
                 : isBusyQueue
-                  ? '队列处理中'
+                  ? '处理中'
                   : isDirty
-                    ? '保存并推草稿箱'
+                    ? '保存并加入队列'
                     : draft.status === 'draft_saved'
-                      ? '再次推草稿箱'
-                      : '推入草稿箱'}
+                      ? '再次存入草稿'
+                      : '加入草稿队列'}
             </button>
             <button
               type="button"
@@ -867,14 +973,14 @@ export function ProductDetailDrawer({
 
             <div>
               <label className="block text-xs font-semibold text-slate-600 mb-1">
-                本款基准拼单价（留空按模板）
+                本款基准拼单价（留空按价格模板）
               </label>
               <div className="flex gap-2">
                 <NumberInput
                   allowEmpty
                   min={0.01}
                   step="0.1"
-                  placeholder="沿用模板默认"
+                  placeholder="沿用价格模板"
                   value={draft.baseGroupPrice}
                   onChange={(val) => setDraft({ ...draft, baseGroupPrice: val })}
                   className="input-base w-full px-3 py-2 text-xs"
@@ -895,6 +1001,124 @@ export function ProductDetailDrawer({
                 )}
               </div>
             </div>
+
+            {/* 三大独立子模板 & 拿货成本价 */}
+            <div>
+              <label className="block text-xs font-semibold text-slate-600 mb-1">
+                商品属性模板
+              </label>
+              <select
+                value={draft.attributeTemplateId || ''}
+                onChange={(e) =>
+                  setDraft({
+                    ...draft,
+                    attributeTemplateId: e.target.value || null,
+                  })
+                }
+                className="select-base w-full pl-3 py-2 text-xs"
+              >
+                <option value="">-- 沿用总模板属性 --</option>
+                {attributeTemplates.map((a) => (
+                  <option key={a.id} value={a.id}>
+                    {a.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-slate-600 mb-1">
+                价格模板 & 拿货成本 (¥)
+              </label>
+              <div className="flex gap-1.5">
+                <select
+                  value={draft.priceTemplateId || ''}
+                  onChange={(e) => {
+                    const nextId = e.target.value || null;
+                    setDraft({ ...draft, priceTemplateId: nextId });
+                    if (nextId) void handleRecalcPrices(nextId);
+                  }}
+                  className="select-base flex-1 min-w-0 pl-2.5 py-2 text-xs"
+                >
+                  <option value="">沿用总模板</option>
+                  {priceTemplates.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.name}
+                    </option>
+                  ))}
+                </select>
+                <NumberInput
+                  allowEmpty
+                  min={0}
+                  step="0.5"
+                  placeholder="成本¥"
+                  value={draft.costPrice ?? null}
+                  onChange={(val) => setDraft({ ...draft, costPrice: val })}
+                  className="input-base w-20 px-2 py-2 text-xs"
+                  title="本款拿货成本价（搭配成本公式型价格模板使用）"
+                />
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-slate-600 mb-1">
+                产品颜色模板（可选重排/裂变）
+              </label>
+              <div className="flex gap-1.5">
+                <select
+                  value={draft.colorTemplateId || ''}
+                  onChange={(e) =>
+                    setDraft({
+                      ...draft,
+                      colorTemplateId: e.target.value || null,
+                    })
+                  }
+                  className="select-base flex-1 min-w-0 pl-2.5 py-2 text-xs"
+                >
+                  <option value="">-- 不套用 --</option>
+                  {colorTemplates.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.name}
+                    </option>
+                  ))}
+                </select>
+                <select
+                  value={colorMode}
+                  onChange={(e) =>
+                    setColorMode(e.target.value as ColorApplyMode)
+                  }
+                  className="select-base w-24 pl-1.5 py-2 text-[11px]"
+                >
+                  <option value="match_existing">匹配图</option>
+                  <option value="match_and_fill">补齐色</option>
+                  <option value="replace_all">全重置</option>
+                </select>
+                {draft.colorTemplateId && (
+                  <button
+                    type="button"
+                    disabled={busyAction === 'apply-color'}
+                    onClick={() =>
+                      void handleApplyColorTemplate(
+                        draft.colorTemplateId!,
+                        colorMode,
+                      )
+                    }
+                    className="btn-secondary px-2.5 py-2 rounded-xl text-xs font-medium whitespace-nowrap"
+                  >
+                    {busyAction === 'apply-color' ? '应用中' : '应用色板'}
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {draft.knowledgeRefs && draft.knowledgeRefs.length > 0 && (
+              <div className="md:col-span-3 px-3 py-2 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-900">
+                <strong>知识库参考关联：</strong>
+                {draft.knowledgeRefs
+                  .map((r) => `${r.styleCode ? `[${r.styleCode}] ` : ''}${r.name}（${r.matchedReasons.join('、')}）`)
+                  .join(' ； ')}
+              </div>
+            )}
           </div>
 
           {/* Tabs */}
@@ -1149,16 +1373,25 @@ export function ProductDetailDrawer({
                         </th>
                         <th className="py-2.5 px-3">款式 / 颜色</th>
                         <th className="py-2.5 px-3">适用机型</th>
-                        <th className="py-2.5 px-3 w-28">拼单价(¥)</th>
-                        <th className="py-2.5 px-3 w-28">单买价(¥)</th>
-                        <th className="py-2.5 px-3 w-24">库存</th>
-                        <th className="py-2.5 px-3 w-44">商家编码</th>
+                        <th className="py-2.5 px-3 w-24">拼单价(¥)</th>
+                        <th className="py-2.5 px-3 w-24">单买价(¥)</th>
+                        <th className="py-2.5 px-3 w-24">参考价(¥)</th>
+                        <th className="py-2.5 px-3 w-20">库存</th>
+                        <th className="py-2.5 px-3 w-40">商家编码</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100 bg-white">
                       {filteredSkus.map((sku, rIdx) => {
                         const badPrice = preflight.invertedPriceSkuIds.has(sku.id);
                         const dupCode = preflight.duplicateSkuIds.has(sku.id);
+                        const explanation = explainSkuPrice({
+                          sku,
+                          product: draft,
+                          template: activeTpl,
+                          priceTemplate: activePriceTpl,
+                          models,
+                        });
+                        const showExplain = explainSkuId === sku.id;
                         return (
                           <tr
                             key={sku.id}
@@ -1179,29 +1412,63 @@ export function ProductDetailDrawer({
                                 }
                               />
                             </td>
-                            <td className="py-2 px-3 font-medium text-slate-800">
+                            <td className="py-2 px-3 font-medium text-[#182336]">
                               {sku.variantName}
                             </td>
-                            <td className="py-2 px-3 text-slate-600">
-                              {sku.modelName}
+                            <td className="py-2 px-3 text-[#54657a]">
+                              <div>{sku.modelName}</div>
+                              {showExplain && (
+                                <div className="mt-1 p-2 rounded-lg bg-[#f4f6f9] border border-[#dce3ea] text-[11px] space-y-0.5">
+                                  <div className="font-semibold text-[#182336]">
+                                    当前拼单价 ¥{explanation.finalGroupPrice.toFixed(2)}
+                                  </div>
+                                  {explanation.lines.map((ln, idx) => (
+                                    <div
+                                      key={idx}
+                                      className="flex items-center justify-between gap-2 text-[#54657a]"
+                                    >
+                                      <span>{ln.label}</span>
+                                      <span className="tabular-nums font-medium text-[#182336]">
+                                        {idx === 0
+                                          ? `¥${ln.amount.toFixed(2)}`
+                                          : `${ln.amount >= 0 ? '+' : '-'}¥${Math.abs(ln.amount).toFixed(2)}`}
+                                      </span>
+                                    </div>
+                                  ))}
+                                </div>
+                              )}
                             </td>
                             <td className="py-2 px-3">
-                              <NumberInput
-                                ref={(el) => {
-                                  if (el) skuInputRefs.current.set(`${rIdx}:group`, el);
-                                  else skuInputRefs.current.delete(`${rIdx}:group`);
-                                }}
-                                step="0.1"
-                                min={0.01}
-                                value={sku.groupPrice}
-                                onKeyDown={(e) => handleCellKeyDown(e, rIdx, 'group')}
-                                onChange={(val) =>
-                                  updateSkuField(sku.id, 'groupPrice', val ?? 0)
-                                }
-                                className={`w-full px-2 py-1 border rounded-lg focus:outline-none focus:border-slate-900 ${
-                                  badPrice ? 'border-rose-400 bg-white' : 'border-slate-200'
-                                }`}
-                              />
+                              <div className="flex items-center gap-1">
+                                <NumberInput
+                                  ref={(el) => {
+                                    if (el) skuInputRefs.current.set(`${rIdx}:group`, el);
+                                    else skuInputRefs.current.delete(`${rIdx}:group`);
+                                  }}
+                                  step="0.1"
+                                  min={0.01}
+                                  value={sku.groupPrice}
+                                  onKeyDown={(e) => handleCellKeyDown(e, rIdx, 'group')}
+                                  onChange={(val) =>
+                                    updateSkuField(sku.id, 'groupPrice', val ?? 0)
+                                  }
+                                  className={`w-full px-2 py-1 border rounded-lg focus:outline-none focus:border-[#26598b] ${
+                                    badPrice ? 'border-[#c52b22] bg-white' : 'border-[#cfd6de]'
+                                  }`}
+                                />
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setExplainSkuId(showExplain ? null : sku.id)
+                                  }
+                                  title={explanation.summaryText}
+                                  className={`p-1 rounded text-[#54657a] hover:text-[#215b97] shrink-0 ${
+                                    showExplain ? 'bg-[#e6f2ff] text-[#145f9a]' : ''
+                                  }`}
+                                >
+                                  <Info className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
                             </td>
                             <td className="py-2 px-3">
                               <NumberInput
@@ -1219,6 +1486,22 @@ export function ProductDetailDrawer({
                                 className={`w-full px-2 py-1 border rounded-lg focus:outline-none focus:border-slate-900 ${
                                   badPrice ? 'border-rose-400 bg-white' : 'border-slate-200'
                                 }`}
+                              />
+                            </td>
+                            <td className="py-2 px-3">
+                              <NumberInput
+                                allowEmpty
+                                step="1"
+                                min={0.01}
+                                value={sku.marketPrice ?? null}
+                                onChange={(val) =>
+                                  updateSkuField(
+                                    sku.id,
+                                    'marketPrice',
+                                    val ?? undefined,
+                                  )
+                                }
+                                className="w-full px-2 py-1 border border-slate-200 rounded-lg focus:outline-none focus:border-slate-900"
                               />
                             </td>
                             <td className="py-2 px-3">

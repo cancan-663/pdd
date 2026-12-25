@@ -4,11 +4,15 @@ import crypto from 'node:crypto';
 import * as XLSX from 'xlsx';
 import sharp from 'sharp';
 import type {
+  AttributeTemplate,
   CaseTemplate,
+  ColorApplyMode,
+  ColorTemplate,
   DeviceModel,
   ImageAsset,
   ImageFitMode,
   ImageRole,
+  PriceTemplate,
   ProductItem,
   ProductVariant,
   ScanFolderPreviewItem,
@@ -16,10 +20,12 @@ import type {
 } from '../../shared/types.js';
 import { processAllProductImages } from './imageProcessor.js';
 import {
+  applyColorTemplateToVariants,
   buildSkuMatrix,
   normalizeCodeToken,
   renderProductTitle,
 } from './skuGenerator.js';
+import { resolveReadyOrPendingStatus } from '../../shared/preflight.js';
 
 const IMAGE_EXTS = new Set(['.jpg', '.jpeg', '.png', '.webp']);
 
@@ -31,7 +37,11 @@ export interface ExcelOverrideRow {
   key: string; // 匹配文件夹名或款号
   title?: string;
   baseGroupPrice?: number;
+  costPrice?: number;
   templateName?: string;
+  attributeTemplateName?: string;
+  colorTemplateName?: string;
+  priceTemplateName?: string;
   shopName?: string;
   notes?: string;
 }
@@ -122,7 +132,18 @@ export function loadExcelOverrides(rootDir: string): Map<string, ExcelOverrideRo
           row['price'];
         const parsedPrice =
           priceRaw !== undefined && priceRaw !== '' ? Number(priceRaw) : undefined;
+        const costRaw =
+          row['拿货价'] ??
+          row['成本价'] ??
+          row['进货价'] ??
+          row['供货价'] ??
+          row['costPrice'];
+        const parsedCost =
+          costRaw !== undefined && costRaw !== '' ? Number(costRaw) : undefined;
         const tplRaw = row['模板'] ?? row['模板名'] ?? row['套用模板'] ?? row['template'];
+        const attrTplRaw = row['属性模板'] ?? row['商品属性模板'] ?? row['attributeTemplate'];
+        const colorTplRaw = row['颜色模板'] ?? row['产品颜色模板'] ?? row['colorTemplate'];
+        const priceTplRaw = row['价格模板'] ?? row['定价模板'] ?? row['priceTemplate'];
         const shopRaw = row['店铺'] ?? row['店铺名'] ?? row['目标店铺'] ?? row['shop'];
         const titleRaw = row['标题'] ?? row['商品标题'] ?? row['title'];
         const notesRaw = row['备注'] ?? row['notes'];
@@ -131,7 +152,11 @@ export function loadExcelOverrides(rootDir: string): Map<string, ExcelOverrideRo
           key,
           title: titleRaw ? String(titleRaw).trim() : undefined,
           baseGroupPrice: parsedPrice && !Number.isNaN(parsedPrice) ? parsedPrice : undefined,
+          costPrice: parsedCost && !Number.isNaN(parsedCost) ? parsedCost : undefined,
           templateName: tplRaw ? String(tplRaw).trim() : undefined,
+          attributeTemplateName: attrTplRaw ? String(attrTplRaw).trim() : undefined,
+          colorTemplateName: colorTplRaw ? String(colorTplRaw).trim() : undefined,
+          priceTemplateName: priceTplRaw ? String(priceTplRaw).trim() : undefined,
           shopName: shopRaw ? String(shopRaw).trim() : undefined,
           notes: notesRaw ? String(notesRaw).trim() : undefined,
         });
@@ -257,7 +282,11 @@ export function previewMaterialDirectory(
       excelMatched: Boolean(excel),
       excelTitle: excel?.title,
       excelBasePrice: excel?.baseGroupPrice,
+      excelCostPrice: excel?.costPrice,
       excelTemplateName: excel?.templateName,
+      excelAttributeTemplateName: excel?.attributeTemplateName,
+      excelColorTemplateName: excel?.colorTemplateName,
+      excelPriceTemplateName: excel?.priceTemplateName,
       excelShopName: excel?.shopName,
       warnings,
       alreadyImported: existingSourceDirs.has(folderPath),
@@ -275,6 +304,14 @@ export async function importProductFolder(params: {
   rootDir?: string;
   template: CaseTemplate;
   allTemplates?: CaseTemplate[];
+  allAttributeTemplates?: AttributeTemplate[];
+  allColorTemplates?: ColorTemplate[];
+  allPriceTemplates?: PriceTemplate[];
+  attributeTemplateId?: string | null;
+  colorTemplateId?: string | null;
+  colorApplyMode?: ColorApplyMode;
+  priceTemplateId?: string | null;
+  defaultCostPrice?: number | null;
   allShops?: Shop[];
   allModels: DeviceModel[];
   targetShopId: string | null;
@@ -285,6 +322,14 @@ export async function importProductFolder(params: {
     folderPath,
     template: fallbackTemplate,
     allTemplates = [],
+    allAttributeTemplates = [],
+    allColorTemplates = [],
+    allPriceTemplates = [],
+    attributeTemplateId: explicitAttrTplId,
+    colorTemplateId: explicitColorTplId,
+    colorApplyMode,
+    priceTemplateId: explicitPriceTplId,
+    defaultCostPrice = null,
     allShops = [],
     allModels,
     targetShopId: fallbackShopId,
@@ -309,6 +354,48 @@ export async function importProductFolder(params: {
       )
     : undefined;
   const template = matchedTpl || fallbackTemplate;
+
+  const findByName = <T extends { id: string; name: string }>(
+    list: T[],
+    nameStr?: string,
+  ): T | undefined => {
+    if (!nameStr) return undefined;
+    const kw = nameStr.toLowerCase();
+    return (
+      list.find((x) => x.name.toLowerCase() === kw) ||
+      list.find((x) => x.name.toLowerCase().includes(kw))
+    );
+  };
+
+  const resolvedAttrTpl =
+    findByName(allAttributeTemplates, excel?.attributeTemplateName) ||
+    (explicitAttrTplId
+      ? allAttributeTemplates.find((x) => x.id === explicitAttrTplId)
+      : undefined) ||
+    (template.attributeTemplateId
+      ? allAttributeTemplates.find((x) => x.id === template.attributeTemplateId)
+      : undefined) ||
+    null;
+
+  const resolvedColorTpl =
+    findByName(allColorTemplates, excel?.colorTemplateName) ||
+    (explicitColorTplId
+      ? allColorTemplates.find((x) => x.id === explicitColorTplId)
+      : undefined) ||
+    (template.colorTemplateId
+      ? allColorTemplates.find((x) => x.id === template.colorTemplateId)
+      : undefined) ||
+    null;
+
+  const resolvedPriceTpl =
+    findByName(allPriceTemplates, excel?.priceTemplateName) ||
+    (explicitPriceTplId
+      ? allPriceTemplates.find((x) => x.id === explicitPriceTplId)
+      : undefined) ||
+    (template.priceTemplateId
+      ? allPriceTemplates.find((x) => x.id === template.priceTemplateId)
+      : undefined) ||
+    null;
 
   const matchedShop = excel?.shopName
     ? allShops.find(
@@ -350,7 +437,7 @@ export async function importProductFolder(params: {
           {
             id: crypto.randomUUID(),
             name: '默认款式',
-            code: 'DEF',
+            code: 'STD',
             imageId: processed.mainImages[0]?.id || null,
             imagePath:
               processed.mainImages[0]?.processedPath ||
@@ -361,40 +448,55 @@ export async function importProductFolder(params: {
           },
         ];
 
+  const shapedVariants = resolvedColorTpl
+    ? applyColorTemplateToVariants({
+        existingVariants: rawVariants,
+        colorTemplate: resolvedColorTpl,
+        mode: colorApplyMode || resolvedColorTpl.defaultApplyMode,
+        fallbackImageId: processed.mainImages[0]?.id || null,
+        fallbackImagePath:
+          processed.mainImages[0]?.processedPath ||
+          processed.mainImages[0]?.originalPath ||
+          null,
+      })
+    : rawVariants;
+
   const baseGroupPriceOverride = excel?.baseGroupPrice ?? existingProduct?.baseGroupPrice ?? null;
+  const costPrice = excel?.costPrice ?? defaultCostPrice ?? existingProduct?.costPrice ?? null;
   const { variants, skus } = buildSkuMatrix({
     styleCode,
     template,
+    priceTemplate: resolvedPriceTpl,
     allModels,
-    variants: rawVariants,
+    variants: shapedVariants,
     baseGroupPriceOverride,
+    costPrice,
     resetVariantRules: true,
   });
 
   const title =
     excel?.title?.trim() || renderProductTitle(template, name, styleCode);
 
-  const isReady =
-    processed.mainImages.length > 0 &&
-    skus.some((s) => s.enabled) &&
-    processed.summary.errors === 0;
-
   const now = new Date().toISOString();
 
-  return {
+  const product: ProductItem = {
     id: productId,
     styleCode,
     name,
     title,
     templateId: template.id,
+    attributeTemplateId: resolvedAttrTpl?.id ?? null,
+    colorTemplateId: resolvedColorTpl?.id ?? null,
+    priceTemplateId: resolvedPriceTpl?.id ?? null,
     targetShopId,
     sourceDir: folderPath,
-    status: isReady ? 'ready' : 'draft_pending',
+    status: 'draft_pending',
     mainImages: processed.mainImages,
     detailImages: processed.detailImages,
     variants,
     skus,
     baseGroupPrice: baseGroupPriceOverride,
+    costPrice,
     attributesOverride: existingProduct?.attributesOverride || {},
     notes: excel?.notes || existingProduct?.notes || '',
     imageCheckSummary: processed.summary,
@@ -404,6 +506,27 @@ export async function importProductFolder(params: {
     createdAt: existingProduct?.createdAt || now,
     updatedAt: now,
   };
+  product.status = resolveReadyOrPendingStatus(product);
+  return product;
+}
+
+/**
+ * 检查某个款式文件夹在关联 Excel 补充表中是否已填写原始标题。
+ */
+export function getExcelTitleForFolder(
+  folderPath: string,
+  rootDir?: string,
+): string | null {
+  const folderName = path.basename(folderPath);
+  const resolvedRoot = rootDir || path.dirname(folderPath);
+  const overrides = loadExcelOverrides(resolvedRoot);
+  const { styleCode, name } = parseFolderNaming(folderName);
+  const excel =
+    overrides.get(folderName.toLowerCase()) ||
+    overrides.get(styleCode.toLowerCase()) ||
+    overrides.get(name.toLowerCase());
+  const raw = excel?.title?.trim();
+  return raw ? raw : null;
 }
 
 /**
@@ -482,22 +605,19 @@ export async function rescanProductFolder(params: {
       })
     : { variants: mergedVariants, skus: product.skus };
 
-  const isReady =
-    processed.mainImages.length > 0 &&
-    built.skus.some((s) => s.enabled) &&
-    processed.summary.errors === 0;
-
-  return {
+  const nextProduct: ProductItem = {
     ...product,
     mainImages: processed.mainImages,
     detailImages: processed.detailImages,
     variants: built.variants,
     skus: built.skus,
     imageCheckSummary: processed.summary,
-    status:
-      product.status === 'draft_pending' && isReady ? 'ready' : product.status,
     updatedAt: new Date().toISOString(),
   };
+  if (product.status === 'draft_pending' || product.status === 'ready') {
+    nextProduct.status = resolveReadyOrPendingStatus(nextProduct);
+  }
+  return nextProduct;
 }
 
 /**
@@ -511,18 +631,26 @@ export function generateExcelTemplateBuffer(): Buffer {
       款号: 'KC101',
       标题: '适用苹果16/15ProMax手机壳奶油小熊液态硅胶防摔壳',
       拼单价: 15.8,
+      拿货价: 4.5,
       模板: '苹果全系列卡通/透明防摔壳标准模板',
+      属性模板: '',
+      颜色模板: '',
+      价格模板: '',
       店铺: '',
-      备注: '标题/模板/店铺留空则按导入页默认设置自动生成',
+      备注: '标题/模板/子模板/店铺留空则按导入页默认设置自动生成',
     },
     {
       文件夹名: 'KC102_极简钛灰电镀支架壳',
       款号: 'KC102',
       标题: '',
       拼单价: 19.9,
+      拿货价: 6.2,
       模板: '',
+      属性模板: '',
+      颜色模板: '',
+      价格模板: '',
       店铺: '',
-      备注: '按文件夹名或款号任一匹配即可',
+      备注: '按文件夹名或款号任一匹配即可；若价格模板为成本公式模式，将用拿货价自动算价',
     },
   ]);
   ws['!cols'] = [
@@ -530,7 +658,11 @@ export function generateExcelTemplateBuffer(): Buffer {
     { wch: 12 },
     { wch: 48 },
     { wch: 10 },
+    { wch: 10 },
     { wch: 30 },
+    { wch: 22 },
+    { wch: 22 },
+    { wch: 22 },
     { wch: 20 },
     { wch: 34 },
   ];

@@ -33,6 +33,7 @@ import type {
 } from '@shared/types';
 import { api, fileUrl } from '../api/client';
 import { ShopLoginBadge, TaskStatusBadge } from '../components/StatusBadge';
+import { WorkbenchDiagnosticCard } from '../components/WorkbenchDiagnosticCard';
 import { useToast } from '../components/Toast';
 import { useConfirm } from '../components/ConfirmDialog';
 import {
@@ -297,6 +298,19 @@ export function ShopsLogsPage({
     }
   };
 
+  const handleApproveReviewTask = async (task: QueueTask) => {
+    setBusyTaskId(task.id);
+    try {
+      await api.approveReviewTask(task.id);
+      await onRefresh();
+      toast.success(`已确认复核并单独放行「${task.styleCode}」`);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyTaskId(null);
+    }
+  };
+
   const handleRetryAllFailed = async () => {
     try {
       const res = await api.retryAllFailedTasks();
@@ -399,7 +413,9 @@ export function ShopsLogsPage({
     return (
       task.status === 'running' ||
       task.status === 'failed' ||
-      task.status === 'paused_auth'
+      task.status === 'paused_auth' ||
+      task.status === 'pending_verify' ||
+      task.status === 'paused_review'
     );
   };
 
@@ -467,13 +483,13 @@ export function ShopsLogsPage({
             type="button"
             disabled={switchingMode}
             onClick={() => void handleSwitchMode('mock')}
-            className={`px-3 py-1.5 rounded-xl border font-semibold transition-colors disabled:opacity-50 ${
+            className={`px-3 py-1.5 rounded-lg border font-semibold transition-colors disabled:opacity-50 ${
               isMockMode
-                ? 'bg-amber-600 text-white border-amber-600 shadow-2xs'
+                ? 'bg-[#995005] text-white border-[#995005]'
                 : 'btn-secondary'
             }`}
           >
-            演练沙盒（安全测试）
+            演练模式（安全测试）
           </button>
         </div>
       </div>
@@ -490,6 +506,8 @@ export function ShopsLogsPage({
 
       {subTab === 'shops_logs' && (
         <>
+          <WorkbenchDiagnosticCard shops={shops} onRefresh={onRefresh} />
+
           {/* Shops */}
           <div className="card-surface p-5 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-3">
@@ -853,11 +871,13 @@ export function ShopsLogsPage({
                     className="select-base pl-2.5 py-1 text-xs"
                   >
                     <option value="all">全部状态</option>
-                    <option value="running">填表中</option>
+                    <option value="running">填写中</option>
                     <option value="queued">排队中</option>
-                    <option value="paused_auth">待扫码/验证</option>
+                    <option value="paused_review">待人工复核</option>
+                    <option value="paused_auth">待验证</option>
+                    <option value="pending_verify">待核实</option>
                     <option value="succeeded">已存草稿</option>
-                    <option value="failed">失败</option>
+                    <option value="failed">保存失败</option>
                     <option value="cancelled">已取消</option>
                   </select>
                   <select
@@ -927,7 +947,30 @@ export function ShopsLogsPage({
                               className="btn-secondary inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs"
                             >
                               <ImageIcon className="w-3.5 h-3.5" />
-                              截图
+                              查看现场
+                            </button>
+                          )}
+                          {task.status === 'pending_verify' && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void onOpenDraft(task.shopId, selectors?.goodsListUrl)
+                              }
+                              className="btn-secondary inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-medium"
+                            >
+                              <ExternalLink className="w-3 h-3" />
+                              打开草稿箱
+                            </button>
+                          )}
+                          {task.status === 'paused_review' && (
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() => void handleApproveReviewTask(task)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#995005] text-white text-xs font-semibold hover:opacity-90 disabled:opacity-40"
+                            >
+                              <Play className="w-3 h-3" />
+                              确认复核并放行
                             </button>
                           )}
                           {(task.status === 'failed' ||
@@ -943,12 +986,13 @@ export function ShopsLogsPage({
                             </button>
                           )}
                           {(task.status === 'queued' ||
-                            task.status === 'paused_auth') && (
+                            task.status === 'paused_auth' ||
+                            task.status === 'paused_review') && (
                             <button
                               type="button"
                               disabled={busy}
                               onClick={() => void handleCancelTask(task)}
-                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-rose-200 text-rose-600 text-xs hover:bg-rose-50 disabled:opacity-40"
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-rose-200 text-[#c52b22] text-xs hover:bg-rose-50 disabled:opacity-40"
                             >
                               <XCircle className="w-3 h-3" />
                               取消
@@ -963,12 +1007,14 @@ export function ShopsLogsPage({
                           <div
                             className={`h-full transition-all duration-300 ${
                               task.status === 'failed'
-                                ? 'bg-rose-500'
+                                ? 'bg-[#c52b22]'
                                 : task.status === 'succeeded'
-                                  ? 'bg-emerald-500'
-                                  : task.status === 'paused_auth'
+                                  ? 'bg-[#087556]'
+                                  : task.status === 'paused_auth' ||
+                                      task.status === 'pending_verify' ||
+                                      task.status === 'paused_review'
                                     ? 'bg-amber-500'
-                                    : 'bg-indigo-600'
+                                    : 'bg-[#26598b]'
                             }`}
                             style={{ width: `${task.progress}%` }}
                           />
@@ -980,13 +1026,15 @@ export function ShopsLogsPage({
 
                       {task.errorMessage && (
                         <div
-                          className={`ml-5 text-xs px-3 py-2 rounded-lg border ${
-                            task.status === 'succeeded'
-                              ? 'bg-amber-50 text-amber-900 border-amber-200'
-                              : 'bg-rose-50 text-rose-700 border-rose-200'
+                          className={`ml-5 text-xs px-3 py-2 rounded-lg border flex flex-wrap items-center justify-between gap-2 ${
+                            task.status === 'pending_verify' ||
+                            task.status === 'paused_review' ||
+                            task.status === 'paused_auth'
+                              ? 'bg-[#fff2cf]/75 text-[#995005] border-[#f2d48f]'
+                              : 'bg-[#fdecec] text-[#b42318] border-[#f6c5c2]'
                           }`}
                         >
-                          {task.errorMessage}
+                          <span>{task.errorMessage}</span>
                         </div>
                       )}
 

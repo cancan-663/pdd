@@ -18,17 +18,29 @@ import {
 import {
   applyTemplateToProduct,
   buildSkuMatrix,
+  filterAiAttributesForEmptySlots,
   renderProductTitle,
 } from './services/skuGenerator.js';
+import {
+  createProductsFromKnowledgeItems,
+  extractAttributeTemplateFromKnowledge,
+  extractColorTemplateFromKnowledge,
+  extractPriceTemplateFromKnowledge,
+  generateSampleKnowledgeMaterials,
+  importKnowledgeFolder,
+  searchRelevantKnowledge,
+} from './services/knowledgeBase.js';
 import { processAllProductImages } from './services/imageProcessor.js';
 import {
   generateExcelTemplateBuffer,
   generateSampleMaterials,
+  getExcelTitleForFolder,
   importProductFolder,
   normalizeLocalPath,
   previewMaterialDirectory,
   rescanProductFolder,
 } from './services/scanner.js';
+import { resolveReadyOrPendingStatus } from '../shared/preflight.js';
 import {
   getDefaultSelectorConfig,
   loadSelectorConfig,
@@ -40,11 +52,27 @@ import {
   probePublishPageDom,
 } from './automation/pddAdapter.js';
 import { QueueRunner } from './automation/queueRunner.js';
+import {
+  enumerateWorkbenchWindows,
+  launchWorkbenchWithCdp,
+  probeWorkbenchEnvironment,
+} from './automation/winWorkbenchBridge.js';
+import { captureCurrentWorkbenchPage } from './automation/workbenchChannel.js';
 import { createMockPddRouter } from './routes/mockPddPage.js';
+import { createApiHubRouter } from './routes/apiHubRoutes.js';
+import { createExternalApiRouter } from './routes/externalApi.js';
+import { recognizePhoneCase } from './services/caseRecognizer.js';
+import { generatePddTitles } from './services/titleGenerator.js';
 import type {
+  AttributeTemplate,
   CaseTemplate,
+  ColorApplyMode,
+  ColorTemplate,
   DeviceModel,
   ImageFitMode,
+  ImportTitleMode,
+  KnowledgeItem,
+  PriceTemplate,
   ProductItem,
 } from '../shared/types.js';
 
@@ -71,10 +99,69 @@ export function createApp(serverPort = Number(process.env.PORT || 3456)) {
 
   const app = express();
   app.use(cors());
-  app.use(express.json({ limit: '10mb' }));
+  app.use(express.json({ limit: '35mb' }));
 
   // 内置本地演练页
   app.use('/mock-pdd', createMockPddRouter());
+
+  // 外接 API 连接器管理、手机壳复合识别与 AI 写标题路由
+  app.use('/api/hub', createApiHubRouter(repo));
+
+  // 对外开放的本地 REST API（/api/v1/*，默认 127.0.0.1 + Token 鉴权）
+  app.use('/api/v1', createExternalApiRouter({ repo, queueRunner }));
+
+  // ==================== 拼多多商家工作台桌面探测与反向读页 ====================
+  app.get('/api/workbench/probe', async (_req, res) => {
+    try {
+      const extraPorts = repo
+        .listShops()
+        .map((s) => s.cdpPort)
+        .filter((p): p is number => typeof p === 'number' && p > 1024);
+      const report = await probeWorkbenchEnvironment(extraPorts);
+      res.json(report);
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  });
+
+  app.get('/api/workbench/windows', async (_req, res) => {
+    try {
+      const windows = await enumerateWorkbenchWindows(true);
+      res.json({ windows });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  });
+
+  app.post('/api/workbench/launch-cdp', (req, res) => {
+    const exePath = String(req.body?.executablePath || '').trim();
+    const port = Number(req.body?.port || 9222);
+    const result = launchWorkbenchWithCdp(exePath, port);
+    res.status(result.launched ? 200 : 400).json(result);
+  });
+
+  app.post('/api/workbench/capture-page', async (req, res) => {
+    try {
+      const shopId = req.body?.shopId ? String(req.body.shopId) : null;
+      const shop = shopId ? repo.getShop(shopId) : null;
+      const cdpPort = req.body?.cdpPort ? Number(req.body.cdpPort) : null;
+      const hwnd = req.body?.hwnd ? String(req.body.hwnd) : null;
+      const snapshot = await captureCurrentWorkbenchPage({
+        shop,
+        cdpPort,
+        hwnd,
+      });
+      res.json(snapshot);
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  });
 
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true, time: new Date().toISOString() });
@@ -98,6 +185,7 @@ export function createApp(serverPort = Number(process.env.PORT || 3456)) {
       SCREENSHOTS_DIR,
       SAMPLE_MATERIALS_DIR,
       ...repo.listProducts().map((p) => p.sourceDir).filter(Boolean),
+      ...repo.listKnowledgeSources().map((s) => s.rootDir).filter(Boolean),
     ];
     if (!allowedRoots.some((root) => isPathInsideDir(filePath, root))) {
       res.status(403).json({ error: '不允许访问工作目录以外的文件' });
@@ -307,6 +395,221 @@ export function createApp(serverPort = Number(process.env.PORT || 3456)) {
     res.json({ deleted: repo.deleteTemplate(req.params.id) });
   });
 
+  // ==================== 三大独立子模板：商品属性 / 产品颜色 / 价格模板 ====================
+  app.get('/api/attribute-templates', (_req, res) => {
+    res.json(repo.listAttributeTemplates());
+  });
+
+  app.post('/api/attribute-templates', (req, res) => {
+    const saved = repo.saveAttributeTemplate(req.body);
+    res.json(saved);
+  });
+
+  app.delete('/api/attribute-templates/:id', (req, res) => {
+    res.json({ deleted: repo.deleteAttributeTemplate(req.params.id) });
+  });
+
+  app.get('/api/color-templates', (_req, res) => {
+    res.json(repo.listColorTemplates());
+  });
+
+  app.post('/api/color-templates', (req, res) => {
+    const saved = repo.saveColorTemplate(req.body);
+    res.json(saved);
+  });
+
+  app.delete('/api/color-templates/:id', (req, res) => {
+    res.json({ deleted: repo.deleteColorTemplate(req.params.id) });
+  });
+
+  app.get('/api/price-templates', (_req, res) => {
+    res.json(repo.listPriceTemplates());
+  });
+
+  app.post('/api/price-templates', (req, res) => {
+    const saved = repo.savePriceTemplate(req.body);
+    res.json(saved);
+  });
+
+  app.delete('/api/price-templates/:id', (req, res) => {
+    res.json({ deleted: repo.deletePriceTemplate(req.params.id) });
+  });
+
+  // ==================== 手机壳知识库（文件夹导入与全链路联动） ====================
+  app.get('/api/knowledge/sources', (_req, res) => {
+    res.json(repo.listKnowledgeSources());
+  });
+
+  app.post('/api/knowledge/create-sample', async (req, res) => {
+    try {
+      const rawDir = req.body?.rootDir
+        ? normalizeLocalPath(String(req.body.rootDir))
+        : '';
+      const targetDir =
+        rawDir || path.join(SAMPLE_MATERIALS_DIR, 'knowledge-sample');
+      const createdDir = await generateSampleKnowledgeMaterials(targetDir);
+      res.json({ rootDir: createdDir });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  });
+
+  app.post('/api/knowledge/import-folder', async (req, res) => {
+    try {
+      const rootDir = normalizeLocalPath(String(req.body?.rootDir || ''));
+      if (!rootDir) {
+        res.status(400).json({ error: '请先选择或输入知识库文件夹路径' });
+        return;
+      }
+      const result = await importKnowledgeFolder({
+        repo,
+        rootDir,
+        name: req.body?.name ? String(req.body.name) : undefined,
+        useVisionAi: Boolean(req.body?.useVisionAi),
+      });
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  });
+
+  app.post('/api/knowledge/sources/:id/resync', async (req, res) => {
+    const src = repo.getKnowledgeSource(req.params.id);
+    if (!src) {
+      res.status(404).json({ error: '知识库目录源不存在' });
+      return;
+    }
+    try {
+      const result = await importKnowledgeFolder({
+        repo,
+        rootDir: src.rootDir,
+        name: src.name,
+        useVisionAi:
+          req.body?.useVisionAi !== undefined
+            ? Boolean(req.body.useVisionAi)
+            : src.useVisionAi,
+      });
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  });
+
+  app.delete('/api/knowledge/sources/:id', (req, res) => {
+    const deleteItems = req.query.deleteItems !== '0';
+    res.json({ deleted: repo.deleteKnowledgeSource(req.params.id, deleteItems) });
+  });
+
+  app.get('/api/knowledge/items', (req, res) => {
+    res.json(
+      repo.listKnowledgeItems({
+        sourceId: req.query.sourceId ? String(req.query.sourceId) : undefined,
+        brand: req.query.brand ? String(req.query.brand) : undefined,
+        keyword: req.query.keyword ? String(req.query.keyword) : undefined,
+      }),
+    );
+  });
+
+  app.post('/api/knowledge/items', (req, res) => {
+    const saved = repo.saveKnowledgeItem(req.body);
+    res.json(saved);
+  });
+
+  app.patch('/api/knowledge/items/:id', (req, res) => {
+    const existing = repo.getKnowledgeItem(req.params.id);
+    if (!existing) {
+      res.status(404).json({ error: '知识条目不存在' });
+      return;
+    }
+    const saved = repo.saveKnowledgeItem({ ...existing, ...req.body, id: existing.id });
+    res.json(saved);
+  });
+
+  app.delete('/api/knowledge/items/:id', (req, res) => {
+    res.json({ deleted: repo.deleteKnowledgeItem(req.params.id) });
+  });
+
+  app.post('/api/knowledge/search', (req, res) => {
+    const out = searchRelevantKnowledge({
+      repo,
+      queryText: String(req.body?.queryText || ''),
+      styleCode: String(req.body?.styleCode || ''),
+      brand: String(req.body?.brand || ''),
+      limit: Number(req.body?.limit || 5),
+    });
+    res.json(out);
+  });
+
+  app.post('/api/knowledge/items/to-products', async (req, res) => {
+    try {
+      const itemIds = Array.isArray(req.body?.itemIds)
+        ? (req.body.itemIds as string[])
+        : [];
+      if (itemIds.length === 0) {
+        res.status(400).json({ error: '请至少勾选一条知识库记录' });
+        return;
+      }
+      const products = await createProductsFromKnowledgeItems({
+        repo,
+        itemIds,
+        templateId: req.body?.templateId ?? null,
+        attributeTemplateId: req.body?.attributeTemplateId ?? null,
+        colorTemplateId: req.body?.colorTemplateId ?? null,
+        colorApplyMode: req.body?.colorApplyMode as ColorApplyMode | undefined,
+        priceTemplateId: req.body?.priceTemplateId ?? null,
+        targetShopId: req.body?.targetShopId ?? null,
+        fitMode: (req.body?.fitMode as ImageFitMode) || 'white',
+      });
+      res.json({ products });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  });
+
+  app.post('/api/knowledge/items/extract-template', (req, res) => {
+    try {
+      const kind = String(req.body?.kind || '');
+      const itemIds = Array.isArray(req.body?.itemIds)
+        ? (req.body.itemIds as string[])
+        : [];
+      const name = req.body?.name ? String(req.body.name) : undefined;
+      if (kind === 'attribute') {
+        res.json({
+          kind,
+          template: extractAttributeTemplateFromKnowledge({ repo, itemIds, name }),
+        });
+        return;
+      }
+      if (kind === 'color') {
+        res.json({
+          kind,
+          template: extractColorTemplateFromKnowledge({ repo, itemIds, name }),
+        });
+        return;
+      }
+      if (kind === 'price') {
+        res.json({
+          kind,
+          template: extractPriceTemplateFromKnowledge({ repo, itemIds, name }),
+        });
+        return;
+      }
+      res.status(400).json({ error: '模板类型必须为 attribute / color / price' });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  });
+
   // ==================== 素材扫描与批量导入 ====================
   app.get('/api/import/default-sample-path', (_req, res) => {
     res.json({ path: SAMPLE_MATERIALS_DIR });
@@ -366,18 +669,37 @@ export function createApp(serverPort = Number(process.env.PORT || 3456)) {
         folderPaths,
         rootDir,
         templateId,
+        attributeTemplateId,
+        colorTemplateId,
+        colorApplyMode,
+        priceTemplateId,
+        defaultCostPrice,
         targetShopId,
         duplicateMode = 'copy',
         fitMode = 'white',
+        autoRecognize = false,
+        autoGenerateTitle = false,
+        titleGenerateMode,
       } = req.body as {
         folderPaths: string[];
         rootDir?: string;
         templateId: string;
+        attributeTemplateId?: string | null;
+        colorTemplateId?: string | null;
+        colorApplyMode?: ColorApplyMode;
+        priceTemplateId?: string | null;
+        defaultCostPrice?: number | null;
         targetShopId: string | null;
         duplicateMode?: 'skip' | 'overwrite' | 'copy';
         fitMode?: ImageFitMode;
+        autoRecognize?: boolean;
+        autoGenerateTitle?: boolean;
+        titleGenerateMode?: ImportTitleMode;
       };
       const cleanRootDir = rootDir ? normalizeLocalPath(rootDir) : undefined;
+      // 标题策略：默认仅补充空白标题，避免悄悄覆盖商家在 Excel 中已填写的成熟标题
+      const effectiveTitleMode: ImportTitleMode =
+        titleGenerateMode || (autoGenerateTitle ? 'fill_blank' : 'keep_original');
 
       const template = repo.getTemplate(templateId);
       if (!template) {
@@ -386,6 +708,9 @@ export function createApp(serverPort = Number(process.env.PORT || 3456)) {
       }
       const allModels = repo.listDeviceModels();
       const allTemplates = repo.listTemplates();
+      const allAttributeTemplates = repo.listAttributeTemplates();
+      const allColorTemplates = repo.listColorTemplates();
+      const allPriceTemplates = repo.listPriceTemplates();
       const allShops = repo.listShops();
       const existingByDir = new Map(
         repo
@@ -393,30 +718,105 @@ export function createApp(serverPort = Number(process.env.PORT || 3456)) {
           .map((p) => [path.resolve(p.sourceDir).toLowerCase(), p]),
       );
       const imported: ProductItem[] = [];
+      const skipped: Array<{ folderPath: string; folderName: string; reason: string }> = [];
+      const failed: Array<{ folderPath: string; folderName: string; error: string }> = [];
       let skippedCount = 0;
 
       for (const folderPath of folderPaths || []) {
+        const folderName = path.basename(folderPath);
         const existing = existingByDir.get(path.resolve(folderPath).toLowerCase());
         if (existing && duplicateMode === 'skip') {
           skippedCount++;
+          skipped.push({
+            folderPath,
+            folderName,
+            reason: '工作台已存在相同源目录的商品',
+          });
           continue;
         }
-        const product = await importProductFolder({
-          folderPath,
-          rootDir: cleanRootDir,
-          template,
-          allTemplates,
-          allShops,
-          allModels,
-          targetShopId,
-          existingProduct: existing && duplicateMode === 'overwrite' ? existing : null,
-          fitMode,
-        });
-        repo.saveProduct(product);
-        imported.push(product);
+        try {
+          const excelOriginalTitle = getExcelTitleForFolder(folderPath, cleanRootDir);
+          let product = await importProductFolder({
+            folderPath,
+            rootDir: cleanRootDir,
+            template,
+            allTemplates,
+            allAttributeTemplates,
+            allColorTemplates,
+            allPriceTemplates,
+            attributeTemplateId,
+            colorTemplateId,
+            colorApplyMode,
+            priceTemplateId,
+            defaultCostPrice,
+            allShops,
+            allModels,
+            targetShopId,
+            existingProduct: existing && duplicateMode === 'overwrite' ? existing : null,
+            fitMode,
+          });
+          if (autoRecognize) {
+            const rec = await recognizePhoneCase({
+              repo,
+              catalogOverride: allModels,
+              input: {
+                images: product.mainImages.slice(0, 2).map((m) => ({
+                  filePath: m.processedPath || m.originalPath,
+                })),
+                folderName,
+                styleCode: product.styleCode,
+                text: [product.title, product.notes].filter(Boolean).join('\n'),
+              },
+            });
+            const effectiveAttrTpl = product.attributeTemplateId
+              ? repo.getAttributeTemplate(product.attributeTemplateId)
+              : null;
+            product = {
+              ...product,
+              recognitionResult: rec,
+              unregisteredModels: rec.unregisteredModels,
+              knowledgeRefs: rec.knowledgeRefs || [],
+              costPrice: product.costPrice ?? rec.suggestedCostPrice ?? null,
+              attributesOverride: filterAiAttributesForEmptySlots({
+                template,
+                attributeTemplate: effectiveAttrTpl,
+                aiSuggestedAttributes: rec.suggestedAttributes,
+                existingOverride: product.attributesOverride,
+              }),
+            };
+          }
+          if (effectiveTitleMode !== 'keep_original') {
+            const gen = await generatePddTitles({
+              repo,
+              input: {
+                recognition: product.recognitionResult,
+                productName: product.name,
+                template,
+              },
+            });
+            const shouldReplaceTitle =
+              effectiveTitleMode === 'overwrite_all' || !excelOriginalTitle;
+            product = {
+              ...product,
+              titleCandidates: gen.candidates,
+              title: shouldReplaceTitle
+                ? gen.candidates[0]?.title || product.title
+                : product.title,
+            };
+          }
+          product.status = resolveReadyOrPendingStatus(product);
+          repo.saveProduct(product);
+          imported.push(product);
+        } catch (itemErr) {
+          failed.push({
+            folderPath,
+            folderName,
+            error: itemErr instanceof Error ? itemErr.message : String(itemErr),
+          });
+        }
       }
 
-      res.json({ imported, skippedCount });
+      res.json({ imported, skippedCount, skipped, failed });
     } catch (err) {
       res.status(500).json({
         error: err instanceof Error ? err.message : String(err),
@@ -453,14 +853,12 @@ export function createApp(serverPort = Number(process.env.PORT || 3456)) {
       updatedAt: new Date().toISOString(),
     };
 
-    // 如果处于草稿前整理状态且已有主图与启用 SKU，自动判定就绪态
+    // 统一与前端提交前体检一致：处于待完善或可提交态时自动按提交前体检结果双向同步
     if (
-      updated.status === 'draft_pending' &&
-      updated.mainImages.length > 0 &&
-      updated.skus.some((s) => s.enabled) &&
-      updated.imageCheckSummary.errors === 0
+      updated.status === 'draft_pending' ||
+      updated.status === 'ready'
     ) {
-      updated.status = 'ready';
+      updated.status = resolveReadyOrPendingStatus(updated);
     }
 
     res.json(repo.saveProduct(updated));
@@ -472,25 +870,77 @@ export function createApp(serverPort = Number(process.env.PORT || 3456)) {
       res.status(404).json({ error: '商品不存在' });
       return;
     }
-    const { templateId, preserveCustomTitle, baseGroupPrice, resetVariantRules } =
-      req.body as {
-        templateId: string;
-        preserveCustomTitle?: boolean;
-        baseGroupPrice?: number | null;
-        resetVariantRules?: boolean;
-      };
-    const template = repo.getTemplate(templateId);
+    const {
+      templateId,
+      attributeTemplateId,
+      colorTemplateId,
+      colorApplyMode,
+      priceTemplateId,
+      applyColorChanges,
+      preserveCustomTitle,
+      baseGroupPrice,
+      costPrice,
+      resetVariantRules,
+    } = req.body as {
+      templateId?: string;
+      attributeTemplateId?: string | null;
+      colorTemplateId?: string | null;
+      colorApplyMode?: ColorApplyMode;
+      priceTemplateId?: string | null;
+      applyColorChanges?: boolean;
+      preserveCustomTitle?: boolean;
+      baseGroupPrice?: number | null;
+      costPrice?: number | null;
+      resetVariantRules?: boolean;
+    };
+    const effectiveTemplateId = templateId || existing.templateId || repo.listTemplates()[0]?.id;
+    const template = effectiveTemplateId ? repo.getTemplate(effectiveTemplateId) : null;
     if (!template) {
       res.status(400).json({ error: '模板不存在' });
       return;
     }
+
+    const nextAttrId =
+      attributeTemplateId !== undefined
+        ? attributeTemplateId
+        : (existing.attributeTemplateId ?? template.attributeTemplateId ?? null);
+    const nextColorId =
+      colorTemplateId !== undefined
+        ? colorTemplateId
+        : (existing.colorTemplateId ?? template.colorTemplateId ?? null);
+    const nextPriceId =
+      priceTemplateId !== undefined
+        ? priceTemplateId
+        : (existing.priceTemplateId ?? template.priceTemplateId ?? null);
+
+    const attributeTemplate = nextAttrId
+      ? repo.getAttributeTemplate(nextAttrId)
+      : null;
+    const colorTemplate = nextColorId
+      ? repo.getColorTemplate(nextColorId)
+      : null;
+    const priceTemplate = nextPriceId
+      ? repo.getPriceTemplate(nextPriceId)
+      : null;
+
     const nextProduct = applyTemplateToProduct({
       product: {
         ...existing,
+        attributeTemplateId: nextAttrId,
+        colorTemplateId: nextColorId,
+        priceTemplateId: nextPriceId,
         baseGroupPrice:
           baseGroupPrice !== undefined ? baseGroupPrice : existing.baseGroupPrice,
+        costPrice: costPrice !== undefined ? costPrice : existing.costPrice,
       },
       template,
+      attributeTemplate,
+      colorTemplate,
+      colorApplyMode,
+      applyColorChanges: Boolean(
+        applyColorChanges || (colorTemplateId !== undefined && colorTemplate),
+      ),
+      priceTemplate,
       allModels: repo.listDeviceModels(),
       preserveCustomTitle,
       resetVariantRules,
@@ -640,10 +1090,7 @@ export function createApp(serverPort = Number(process.env.PORT || 3456)) {
       id: newId,
       styleCode: `${existing.styleCode}-COPY`,
       targetShopId,
-      status:
-        existing.mainImages.length > 0 && existing.skus.some((s) => s.enabled)
-          ? 'ready'
-          : 'draft_pending',
+      status: 'draft_pending',
       mainImages: existing.mainImages.map((img) => ({
         ...img,
         id: crypto.randomUUID(),
@@ -669,6 +1116,7 @@ export function createApp(serverPort = Number(process.env.PORT || 3456)) {
       createdAt: now,
       updatedAt: now,
     };
+    cloned.status = resolveReadyOrPendingStatus(cloned);
     res.status(201).json(repo.saveProduct(cloned));
   });
 
@@ -677,6 +1125,11 @@ export function createApp(serverPort = Number(process.env.PORT || 3456)) {
       ids = [],
       targetShopId,
       templateId,
+      attributeTemplateId,
+      colorTemplateId,
+      colorApplyMode,
+      priceTemplateId,
+      costPrice,
       preserveCustomTitle = false,
       priceDelta,
       priceEnding,
@@ -684,6 +1137,11 @@ export function createApp(serverPort = Number(process.env.PORT || 3456)) {
       ids: string[];
       targetShopId?: string | null;
       templateId?: string;
+      attributeTemplateId?: string | null;
+      colorTemplateId?: string | null;
+      colorApplyMode?: ColorApplyMode;
+      priceTemplateId?: string | null;
+      costPrice?: number | null;
       preserveCustomTitle?: boolean;
       priceDelta?: number;
       priceEnding?: number;
@@ -694,6 +1152,13 @@ export function createApp(serverPort = Number(process.env.PORT || 3456)) {
       res.status(400).json({ error: '模板不存在' });
       return;
     }
+    const explicitAttrTpl =
+      attributeTemplateId ? repo.getAttributeTemplate(attributeTemplateId) : null;
+    const explicitColorTpl =
+      colorTemplateId ? repo.getColorTemplate(colorTemplateId) : null;
+    const explicitPriceTpl =
+      priceTemplateId ? repo.getPriceTemplate(priceTemplateId) : null;
+
     let updatedCount = 0;
     const now = new Date().toISOString();
     for (const id of ids) {
@@ -702,13 +1167,60 @@ export function createApp(serverPort = Number(process.env.PORT || 3456)) {
       if (targetShopId !== undefined) {
         item = { ...item, targetShopId };
       }
-      if (tpl) {
-        item = applyTemplateToProduct({
-          product: item,
-          template: tpl,
-          allModels,
-          preserveCustomTitle,
-        });
+      if (costPrice !== undefined) {
+        item = { ...item, costPrice };
+      }
+      if (attributeTemplateId !== undefined) {
+        item = { ...item, attributeTemplateId: attributeTemplateId || null };
+      }
+
+      const needRecompute = Boolean(
+        tpl ||
+          colorTemplateId !== undefined ||
+          priceTemplateId !== undefined ||
+          costPrice !== undefined,
+      );
+
+      if (needRecompute) {
+        const baseTpl =
+          tpl ||
+          (item.templateId ? repo.getTemplate(item.templateId) : null) ||
+          repo.listTemplates()[0];
+        if (baseTpl) {
+          const effAttrId =
+            attributeTemplateId !== undefined
+              ? attributeTemplateId
+              : (item.attributeTemplateId ?? baseTpl.attributeTemplateId ?? null);
+          const effColorId =
+            colorTemplateId !== undefined
+              ? colorTemplateId
+              : (item.colorTemplateId ?? baseTpl.colorTemplateId ?? null);
+          const effPriceId =
+            priceTemplateId !== undefined
+              ? priceTemplateId
+              : (item.priceTemplateId ?? baseTpl.priceTemplateId ?? null);
+
+          item = applyTemplateToProduct({
+            product: {
+              ...item,
+              attributeTemplateId: effAttrId,
+              colorTemplateId: effColorId,
+              priceTemplateId: effPriceId,
+            },
+            template: baseTpl,
+            attributeTemplate:
+              explicitAttrTpl || (effAttrId ? repo.getAttributeTemplate(effAttrId) : null),
+            colorTemplate:
+              explicitColorTpl || (effColorId ? repo.getColorTemplate(effColorId) : null),
+            colorApplyMode,
+            applyColorChanges: colorTemplateId !== undefined && Boolean(effColorId),
+            priceTemplate:
+              explicitPriceTpl || (effPriceId ? repo.getPriceTemplate(effPriceId) : null),
+            allModels,
+            preserveCustomTitle: tpl ? preserveCustomTitle : true,
+            resetVariantRules: Boolean(tpl || priceTemplateId !== undefined),
+          });
+        }
       }
       if (
         (priceDelta !== undefined && Number.isFinite(priceDelta)) ||
@@ -734,10 +1246,51 @@ export function createApp(serverPort = Number(process.env.PORT || 3456)) {
           }),
         };
       }
+      if (item.status === 'draft_pending' || item.status === 'ready') {
+        item = { ...item, status: resolveReadyOrPendingStatus(item) };
+      }
       repo.saveProduct({ ...item, updatedAt: now });
       updatedCount++;
     }
     res.json({ updatedCount });
+  });
+
+  // 支持批量撤销（恢复改价 / 换模板 / 改店铺 / 删商品 / 改标题前的商品快照）
+  app.post('/api/products/batch-restore', (req, res) => {
+    const items = Array.isArray(req.body?.items)
+      ? (req.body.items as ProductItem[])
+      : [];
+    let restoredCount = 0;
+    const now = new Date().toISOString();
+    for (const item of items) {
+      if (!item || !item.id) continue;
+      repo.saveProduct({ ...item, updatedAt: now });
+      restoredCount++;
+    }
+    res.json({ restoredCount });
+  });
+
+  app.post('/api/products/:id/approve-review', (req, res) => {
+    try {
+      const task = queueRunner.approveReviewProduct(req.params.id);
+      const product = repo.getProduct(req.params.id);
+      res.json({ task, product });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  });
+
+  app.post('/api/products/:id/confirm-verified', (req, res) => {
+    try {
+      const product = queueRunner.confirmVerifiedProduct(req.params.id);
+      res.json(product);
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
   });
 
   app.post('/api/products/batch-delete', (req, res) => {
@@ -798,6 +1351,48 @@ export function createApp(serverPort = Number(process.env.PORT || 3456)) {
       }
       const tasks = queueRunner.enqueueProducts({ productIds, shopId, headless });
       res.json({ tasks });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  });
+
+  // 按各商品绑定店铺分组提交队列（防止跨店串店）
+  app.post('/api/queue/enqueue-multi', (req, res) => {
+    try {
+      const { groups, headless } = req.body as {
+        groups: Array<{ shopId: string; productIds: string[] }>;
+        headless?: boolean;
+      };
+      if (!Array.isArray(groups) || groups.length === 0) {
+        res.status(400).json({ error: '请至少选择一个商品' });
+        return;
+      }
+      const allTasks = [];
+      for (const g of groups) {
+        if (!g.shopId || !Array.isArray(g.productIds) || g.productIds.length === 0) {
+          continue;
+        }
+        const created = queueRunner.enqueueProducts({
+          productIds: g.productIds,
+          shopId: g.shopId,
+          headless,
+        });
+        allTasks.push(...created);
+      }
+      res.json({ tasks: allTasks });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  });
+
+  app.post('/api/queue/tasks/:taskId/approve-review', (req, res) => {
+    try {
+      const task = queueRunner.approveReviewTask(req.params.taskId);
+      res.json(task);
     } catch (err) {
       res.status(400).json({
         error: err instanceof Error ? err.message : String(err),
@@ -874,6 +1469,7 @@ export function createApp(serverPort = Number(process.env.PORT || 3456)) {
           商家编码: s.skuCode,
           拼单价: s.groupPrice,
           单买价: s.singlePrice,
+          市场参考价: s.marketPrice ?? '',
           库存: s.stock,
           是否启用: s.enabled ? '是' : '否',
         });
@@ -897,24 +1493,60 @@ export function createApp(serverPort = Number(process.env.PORT || 3456)) {
   app.get('/api/backup/config', (_req, res) => {
     res.json({
       exportedAt: new Date().toISOString(),
-      version: '1.0',
+      version: '2.0',
       templates: repo.listTemplates(),
+      attributeTemplates: repo.listAttributeTemplates(),
+      colorTemplates: repo.listColorTemplates(),
+      priceTemplates: repo.listPriceTemplates(),
       models: repo.listDeviceModels(),
+      knowledgeItems: repo.listKnowledgeItems(),
     });
   });
 
   app.post('/api/backup/config', (req, res) => {
     const body = req.body as {
       templates?: CaseTemplate[];
+      attributeTemplates?: AttributeTemplate[];
+      colorTemplates?: ColorTemplate[];
+      priceTemplates?: PriceTemplate[];
       models?: DeviceModel[];
+      knowledgeItems?: KnowledgeItem[];
     };
     let modelCount = 0;
     let templateCount = 0;
+    let attributeTemplateCount = 0;
+    let colorTemplateCount = 0;
+    let priceTemplateCount = 0;
+    let knowledgeItemCount = 0;
     if (Array.isArray(body?.models)) {
       for (const m of body.models) {
         if (m && m.name && m.code) {
           repo.upsertDeviceModel(m);
           modelCount++;
+        }
+      }
+    }
+    if (Array.isArray(body?.attributeTemplates)) {
+      for (const a of body.attributeTemplates) {
+        if (a && a.name) {
+          repo.saveAttributeTemplate(a);
+          attributeTemplateCount++;
+        }
+      }
+    }
+    if (Array.isArray(body?.colorTemplates)) {
+      for (const c of body.colorTemplates) {
+        if (c && c.name) {
+          repo.saveColorTemplate(c);
+          colorTemplateCount++;
+        }
+      }
+    }
+    if (Array.isArray(body?.priceTemplates)) {
+      for (const p of body.priceTemplates) {
+        if (p && p.name) {
+          repo.savePriceTemplate(p);
+          priceTemplateCount++;
         }
       }
     }
@@ -926,7 +1558,22 @@ export function createApp(serverPort = Number(process.env.PORT || 3456)) {
         }
       }
     }
-    res.json({ modelCount, templateCount });
+    if (Array.isArray(body?.knowledgeItems)) {
+      for (const k of body.knowledgeItems) {
+        if (k && k.name) {
+          repo.saveKnowledgeItem(k);
+          knowledgeItemCount++;
+        }
+      }
+    }
+    res.json({
+      modelCount,
+      templateCount,
+      attributeTemplateCount,
+      colorTemplateCount,
+      priceTemplateCount,
+      knowledgeItemCount,
+    });
   });
 
   // ==================== 选择器校准配置 ====================
